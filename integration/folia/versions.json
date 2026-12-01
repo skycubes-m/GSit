@@ -1,0 +1,39 @@
+{
+  "metadataCheckedAt": "2026-12-01T17:38:13Z",
+  "servers": {
+    "folia": {
+      "minecraftVersion": "26.3",
+      "build": 28,
+      "channel": "STABLE",
+      "publishedAt": "2026-11-24T20:01:05Z",
+      "artifact": "folia-26.3-28.jar",
+      "url": "https://fill-data.papermc.io/v1/objects/956054a5af3f4ee54f16fa1e0d01cd9d725d92609ba0387c390a78551d63f32f/folia-26.3-28.jar",
+      "sha256": "956054a5af3f4ee54f16fa1e0d01cd9d725d92609ba0387c390a78551d63f32f",
+      "metadataUrl": "https://fill.papermc.io/v3/projects/folia/versions/26.3/builds/28",
+      "sourceCommit": "b5c780830a3987889675871592c76668f37d88cb",
+      "paperCommit": "545bf48adfe4bc4984d7e43986e91bdf0d5ba556"
+    },
+    "paper": {
+      "minecraftVersion": "26.3",
+      "build": 273,
+      "channel": "STABLE",
+      "publishedAt": "2026-12-01T09:41:35Z",
+      "artifact": "paper-26.3-273.jar",
+      "url": "https://fill-data.papermc.io/v1/objects/2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364/paper-26.3-273.jar",
+      "sha256": "2279e4e07120679c8847eee24565b37494b8189b7fd9f33767a3757f2f041364",
+      "metadataUrl": "https://fill.papermc.io/v3/projects/paper/versions/26.3/builds/273",
+      "sourceCommit": "f9a9898347343ac23a52f51fa1ac31180b560177"
+    }
+  },
+  "dockerJavaImage": "eclipse-temurin:25-jre@sha256:4ed132f6832e9804b123e89a849a7b4502756ae64a4ee08ebab939d9d5d0a9fa",
+  "protocolClient": {
+    "package": "minecraft-protocol",
+    "repository": "https://github.com/PrismarineJS/node-minecraft-protocol",
+    "commit": "3473413d32ee09af55aa77579000391be3bb9753",
+    "compatibilityPullRequest": "https://github.com/PrismarineJS/node-minecraft-protocol/pull/1553",
+    "dataPackage": "minecraft-data",
+    "dataRepository": "https://github.com/PrismarineJS/minecraft-data",
+    "dataCommit": "312f3cada17a7d9e2e1a1834fe26f17296163096",
+    "dataPullRequest": "https://github.com/PrismarineJS/minecraft-data/pull/1345"
+  }
+}

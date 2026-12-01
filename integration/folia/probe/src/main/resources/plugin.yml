@@ -1,0 +1,13 @@
+name: GSitFoliaProbe
+version: 0.1.0
+main: dev.geco.gsit.integration.FoliaProbePlugin
+api-version: '26.3'
+folia-supported: true
+depend: [GSit]
+commands:
+  gsit-probe:
+    description: Test-only controller for the GSit integration harness
+    permission: gsit.probe
+permissions:
+  gsit.probe:
+    default: op
