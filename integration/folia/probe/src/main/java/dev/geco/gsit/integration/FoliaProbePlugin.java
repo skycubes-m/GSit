@@ -1,0 +1,970 @@
+package dev.geco.gsit.integration;
+
+import dev.geco.gsit.GSitMain;
+import dev.geco.gsit.api.event.EntitySitEvent;
+import dev.geco.gsit.api.event.EntityStopSitEvent;
+import dev.geco.gsit.api.event.GSitLoadedEvent;
+import dev.geco.gsit.api.event.GSitReloadEvent;
+import dev.geco.gsit.api.event.PreEntitySitEvent;
+import dev.geco.gsit.api.event.PlayerCrawlEvent;
+import dev.geco.gsit.api.event.PlayerPlayerSitEvent;
+import dev.geco.gsit.api.event.PlayerPoseEvent;
+import dev.geco.gsit.api.event.PlayerStopCrawlEvent;
+import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
+import dev.geco.gsit.api.event.PlayerStopPoseEvent;
+import dev.geco.gsit.service.PlayerSitService;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDismountEvent;
+import org.bukkit.event.entity.EntityRemoveEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/** Test-only observations and controls for real server player sessions. */
+public final class FoliaProbePlugin extends JavaPlugin implements Listener, CommandExecutor {
+
+    private static final long REGION_BARRIER_TIMEOUT_MILLIS = 1_000;
+
+    private final ConcurrentMap<String, Player> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, String> sessionNames = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, HelperLocation> helperLocations = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, UUID> playerSeatHelpers = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, PlayerSitHelperGroup> playerSitHelperGroups = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, String> helperRemovalCauses = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<EventRecord> events = new ConcurrentLinkedQueue<>();
+    private final ConcurrentMap<String, String> results = new ConcurrentHashMap<>();
+    private final AtomicReference<SitOverlap> sitOverlap = new AtomicReference<>();
+
+    @Override
+    public void onEnable() {
+        getServer().getPluginManager().registerEvents(this, this);
+        Objects.requireNonNull(getCommand("gsit-probe"), "gsit-probe command is missing").setExecutor(this);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            record("join", "<unobserved>", null, "player is not owned by event region");
+            return;
+        }
+        remember(player);
+        record("join", player.getName(), null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            record("quit", "<unobserved>", null, "player is not owned by event region");
+            sessions.entrySet().removeIf(entry -> {
+                if (entry.getValue() != player) return false;
+                sessionNames.remove(entry.getKey());
+                return true;
+            });
+            return;
+        }
+        record("quit", player.getName(), null, null);
+        String playerKey = key(player.getName());
+        if (sessions.remove(playerKey, player)) {
+            sessionNames.remove(playerKey, player.getName());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onTeleport(PlayerTeleportEvent event) {
+        Player player = event.getPlayer();
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            record("teleport", "<unobserved>", null, "player is not owned by event region");
+            return;
+        }
+        record("teleport", player.getName(), null, event.getCause().name());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onDeath(PlayerDeathEvent event) {
+        Player player = event.getEntity();
+        recordPlayerEvent("death", player, null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onDismount(EntityDismountEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            if (!getServer().isOwnedByCurrentRegion(player)) {
+                record("dismount", "<unobserved>", null, "player is not owned by event region");
+                return;
+            }
+            Entity dismounted = event.getDismounted();
+            if (!getServer().isOwnedByCurrentRegion(dismounted)) {
+                record("dismount", player.getName(), null, "dismounted entity is owned by another region");
+                return;
+            }
+            record("dismount", player.getName(), dismounted.getType().name(), null);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onEntityRemove(EntityRemoveEvent event) {
+        Entity entity = event.getEntity();
+        if (!getServer().isOwnedByCurrentRegion(entity)) return;
+        UUID uuid = entity.getUniqueId();
+        if (helperLocations.containsKey(uuid)) {
+            helperRemovalCauses.put(uuid, event.getCause().name());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPreEntitySit(PreEntitySitEvent event) {
+        SitOverlap overlap = sitOverlap.get();
+        if (overlap == null || !(event.getEntity() instanceof Player player)) return;
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            overlap.unavailable("PreEntitySitEvent player ownership could not be confirmed");
+            return;
+        }
+        overlap.arriveBefore(player.getName(), Thread.currentThread().getName(), Thread.currentThread().getId());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onSit(EntitySitEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            if (!getServer().isOwnedByCurrentRegion(player)) {
+                record("sit_start", "<unobserved>", null, "player is not owned by event region");
+                return;
+            }
+            Entity seatEntity = event.getSeat().getSeatEntity();
+            boolean owned = getServer().isOwnedByCurrentRegion(seatEntity);
+            String helperId = null;
+            if (owned) {
+                UUID uuid = seatEntity.getUniqueId();
+                rememberHelperLocation(uuid, seatEntity.getLocation());
+                playerSeatHelpers.put(player.getUniqueId(), uuid);
+                helperId = uuid.toString();
+            }
+            String playerName = player.getName();
+            record("sit_start", playerName, helperId, owned ? null : "seat entity is not owned by event region");
+            SitOverlap overlap = sitOverlap.get();
+            if (overlap != null) {
+                overlap.arrive(playerName, owned, Thread.currentThread().getName(), Thread.currentThread().getId(), helperId);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onStopSit(EntityStopSitEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            if (!getServer().isOwnedByCurrentRegion(player)) {
+                record("sit_stop", "<unobserved>", null, "player is not owned by event region");
+                return;
+            }
+            UUID helperId = playerSeatHelpers.remove(player.getUniqueId());
+            if (helperId != null) markHelperStopped(helperId);
+            record("sit_stop", player.getName(), helperId == null ? null : helperId.toString(), event.getReason().name());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onCrawl(PlayerCrawlEvent event) {
+        recordPlayerEvent("crawl_start", event.getPlayer(), null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onStopCrawl(PlayerStopCrawlEvent event) {
+        Player player = event.getPlayer();
+        recordPlayerEvent("crawl_stop", player, null, event.getReason().name());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPose(PlayerPoseEvent event) {
+        Player player = event.getPlayer();
+        recordPlayerEvent("pose_start", player, null, event.getPose().getPoseType().name());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onStopPose(PlayerStopPoseEvent event) {
+        Player player = event.getPlayer();
+        recordPlayerEvent("pose_stop", player, null, event.getReason().name());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerSit(PlayerPlayerSitEvent event) {
+        Player player = event.getPlayer();
+        Player target = event.getTarget();
+        if (!getServer().isOwnedByCurrentRegion(player) || !getServer().isOwnedByCurrentRegion(target)) {
+            record("player_sit_start", "<unobserved>", null, "participants are not owned by event region");
+            return;
+        }
+        HelperCapture capture = capturePlayerSitHelpers(target);
+        Set<UUID> participantIds = Set.of(player.getUniqueId(), target.getUniqueId());
+        PlayerSitHelperGroup group = new PlayerSitHelperGroup(participantIds, capture.helperIds());
+        for (UUID participantId : participantIds) playerSitHelperGroups.put(participantId, group);
+        for (UUID helperId : capture.helperIds()) {
+            record("player_sit_helper_start", player.getName(), helperId.toString(), null);
+        }
+        record("player_sit_start", player.getName(), target.getName(), capture.unavailableReason());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onStopPlayerSit(PlayerStopPlayerSitEvent event) {
+        Player player = event.getPlayer();
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            record("player_sit_stop", "<unobserved>", null, "player is not owned by event region");
+            return;
+        }
+        record("player_sit_stop", player.getName(), null, event.getReason().name());
+        PlayerSitHelperGroup group = playerSitHelperGroups.remove(player.getUniqueId());
+        if (group == null) return;
+        for (UUID participantId : group.participants()) playerSitHelperGroups.remove(participantId, group);
+        for (UUID helperId : group.helperIds()) markHelperStopped(helperId);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onGSitReload(GSitReloadEvent event) {
+        record("gsit_reload", "GSit", null, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onGSitLoaded(GSitLoadedEvent event) {
+        record("gsit_loaded", "GSit", null, null);
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage("{\"error\":\"action required\"}");
+            return true;
+        }
+
+        try {
+            switch (args[0].toLowerCase(Locale.ROOT)) {
+                case "status" -> sender.sendMessage(statusJson());
+                case "reset" -> {
+                    events.clear();
+                    results.clear();
+                    sitOverlap.set(null);
+                    sender.sendMessage("{\"status\":\"reset\"}");
+                }
+                case "sessions" -> sender.sendMessage(sessionsJson());
+                case "events" -> sender.sendMessage(eventsJson());
+                case "state" -> {
+                    requireArgs(args, 3);
+                    requestState(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "pair-state" -> {
+                    requireArgs(args, 4);
+                    requestPairState(args[1], requirePlayer(args[2]), requirePlayer(args[3]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "player-sit" -> {
+                    requireArgs(args, 4);
+                    requestPlayerSit(args[1], requirePlayer(args[2]), requirePlayer(args[3]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "dismount" -> {
+                    requireArgs(args, 3);
+                    requestDismount(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "helper-status" -> {
+                    requireArgs(args, 3);
+                    requestHelperStatus(args[1], UUID.fromString(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "sit-overlap" -> {
+                    requireArgs(args, 4);
+                    armSitOverlap(args[1], args[2], args[3]);
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "regions" -> {
+                    requireArgs(args, 4);
+                    requestRegions(args[1], requirePlayer(args[2]), args[2], requirePlayer(args[3]), args[3]);
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "result" -> {
+                    requireArgs(args, 2);
+                    sender.sendMessage(results.getOrDefault(args[1], pendingJson(args[1])));
+                }
+                default -> sender.sendMessage("{\"error\":\"unknown action\"}");
+            }
+        } catch (IllegalArgumentException | IllegalStateException exception) {
+            sender.sendMessage("{\"error\":" + quote(exception.getMessage()) + "}");
+        }
+        return true;
+    }
+
+    private void requestState(String id, Player player) {
+        runOnEntity(player, id, () -> stateJson(player), "state");
+    }
+
+    private void requestPairState(String id, Player top, Player bottom) {
+        runOnEntity(top, id, () -> {
+            if (!getServer().isOwnedByCurrentRegion(bottom)) {
+                return "{\"status\":\"failed\",\"reason\":\"players are not owned by the same region\"}";
+            }
+
+            var service = GSitMain.getInstance().getPlayerSitService();
+            boolean topTracked = service.isPlayerInPlayerSitStack(top);
+            boolean bottomTracked = service.isPlayerInPlayerSitStack(bottom);
+            Boolean chainContainsTop = containsPassenger(bottom, top.getUniqueId(), new HashSet<>(), 0);
+            Entity topVehicle = top.getVehicle();
+            boolean topVehicleOwned = topVehicle != null && getServer().isOwnedByCurrentRegion(topVehicle);
+            Location topLocation = top.getLocation();
+            return "{\"status\":\"complete\",\"top\":" + quote(top.getName())
+                    + ",\"bottom\":" + quote(bottom.getName())
+                    + ",\"topTracked\":" + topTracked
+                    + ",\"bottomTracked\":" + bottomTracked
+                    + ",\"topHasVehicle\":" + (topVehicle != null)
+                    + ",\"topVehicleOwnedByCurrentRegion\":" + topVehicleOwned
+                    + ",\"bottomTreeContainsTop\":" + nullableBoolean(chainContainsTop)
+                    + ",\"topPingMs\":" + top.getPing()
+                    + ",\"bottomPingMs\":" + bottom.getPing()
+                    + ",\"owner\":" + quote(Thread.currentThread().getName())
+                    + ",\"x\":" + topLocation.getX()
+                    + ",\"z\":" + topLocation.getZ() + "}";
+        }, "pair-state");
+    }
+
+    private void requestPlayerSit(String id, Player top, Player bottom) {
+        runOnEntity(top, id, () -> {
+            if (!getServer().isOwnedByCurrentRegion(bottom)) {
+                return "{\"status\":\"failed\",\"reason\":\"players are not owned by the same region\"}";
+            }
+            boolean started = GSitMain.getInstance().getPlayerSitService().sitOnPlayer(top, bottom);
+            return "{\"status\":\"complete\",\"started\":" + started
+                    + ",\"top\":" + quote(top.getName())
+                    + ",\"bottom\":" + quote(bottom.getName()) + "}";
+        }, "player-sit");
+    }
+
+    private void requestDismount(String id, Player player) {
+        runOnEntity(player, id, () -> {
+            Entity vehicle = player.getVehicle();
+            if (vehicle != null && !getServer().isOwnedByCurrentRegion(vehicle)) {
+                return "{\"status\":\"unavailable\",\"reason\":\"vehicle is owned by another region\"}";
+            }
+            boolean left = vehicle != null && player.leaveVehicle();
+            return "{\"status\":\"complete\",\"player\":" + quote(player.getName())
+                    + ",\"hadVehicle\":" + (vehicle != null)
+                    + ",\"leftVehicle\":" + left + "}";
+        }, "dismount");
+    }
+
+    private void requestHelperStatus(String id, UUID uuid) {
+        HelperLocation helper = helperLocations.get(uuid);
+        if (helper == null) {
+            results.put(id, "{\"status\":\"unavailable\",\"reason\":\"helper UUID was not captured\",\"uuid\":" + quote(uuid.toString()) + "}");
+            return;
+        }
+        if (!helper.stopObserved()) {
+            results.put(id, "{\"status\":\"unavailable\",\"reason\":\"no owning-region stop observation was recorded\",\"uuid\":" + quote(uuid.toString()) + "}");
+            return;
+        }
+
+        getServer().getRegionScheduler().run(this, helper.world(), helper.chunkX(), helper.chunkZ(), ignored -> {
+            if (!getServer().isOwnedByCurrentRegion(helper.world(), helper.chunkX(), helper.chunkZ())) {
+                results.put(id, "{\"status\":\"unavailable\",\"reason\":\"probe does not own helper lookup region\",\"uuid\":" + quote(uuid.toString()) + "}");
+                return;
+            }
+            if (!helper.world().isChunkLoaded(helper.chunkX(), helper.chunkZ())) {
+                results.put(id, "{\"status\":\"unavailable\",\"reason\":\"helper chunk is unloaded\",\"uuid\":" + quote(uuid.toString()) + "}");
+                return;
+            }
+
+            String removalCause = helperRemovalCauses.get(uuid);
+            if ("UNLOAD".equals(removalCause)) {
+                results.put(id, "{\"status\":\"unavailable\",\"reason\":\"helper entity left the world during chunk unload\",\"uuid\":" + quote(uuid.toString()) + "}");
+                return;
+            }
+
+            Entity entity = helper.world().getEntity(uuid);
+            if (entity == null) {
+                if (removalCause == null) {
+                    results.put(id, "{\"status\":\"unavailable\",\"reason\":\"UUID is absent from the loaded chunk without a confirmed removal event\",\"uuid\":" + quote(uuid.toString()) + "}");
+                    return;
+                }
+                results.put(id, "{\"status\":\"removed\",\"evidence\":\"UUID absent from loaded helper chunk after EntityRemoveEvent\",\"removalCause\":" + quote(removalCause)
+                        + ",\"uuid\":" + quote(uuid.toString()) + "}");
+                helperLocations.remove(uuid);
+                helperRemovalCauses.remove(uuid);
+                return;
+            }
+            if (!getServer().isOwnedByCurrentRegion(entity)) {
+                results.put(id, "{\"status\":\"unavailable\",\"reason\":\"helper entity is owned by another region\",\"uuid\":" + quote(uuid.toString()) + "}");
+                return;
+            }
+            results.put(id, "{\"status\":\"present\",\"uuid\":" + quote(uuid.toString())
+                    + ",\"removalCause\":" + nullableQuote(removalCause)
+                    + ",\"valid\":" + entity.isValid() + ",\"dead\":" + entity.isDead() + "}");
+        });
+    }
+
+    private void armSitOverlap(String id, String firstPlayer, String secondPlayer) {
+        if (key(firstPlayer).equals(key(secondPlayer))) {
+            throw new IllegalArgumentException("sit overlap requires two distinct players");
+        }
+        SitOverlap overlap = new SitOverlap(id, firstPlayer, secondPlayer);
+        if (!sitOverlap.compareAndSet(null, overlap)) {
+            throw new IllegalStateException("a sit overlap observation is already armed");
+        }
+    }
+
+    private void rememberHelperLocation(UUID uuid, Location location) {
+        helperLocations.put(uuid, new HelperLocation(location.getWorld(), location.getBlockX() >> 4,
+                location.getBlockZ() >> 4, false));
+    }
+
+    private void markHelperStopped(UUID uuid) {
+        helperLocations.computeIfPresent(uuid, (ignored, prior) ->
+                new HelperLocation(prior.world(), prior.chunkX(), prior.chunkZ(), true));
+    }
+
+    private HelperCapture capturePlayerSitHelpers(Entity root) {
+        List<UUID> helperIds = new ArrayList<>();
+        Set<UUID> seen = new HashSet<>();
+        AtomicReference<String> unavailableReason = new AtomicReference<>();
+        collectPlayerSitHelpers(root, seen, 0, helperIds, unavailableReason);
+        return new HelperCapture(List.copyOf(helperIds), unavailableReason.get());
+    }
+
+    private void collectPlayerSitHelpers(
+            Entity entity,
+            Set<UUID> seen,
+            int depth,
+            List<UUID> helperIds,
+            AtomicReference<String> unavailableReason) {
+        if (!getServer().isOwnedByCurrentRegion(entity)) {
+            unavailableReason.compareAndSet(null, "passenger tree includes an entity owned by another region");
+            return;
+        }
+        if (depth > 16) {
+            unavailableReason.compareAndSet(null, "passenger tree exceeded the probe depth limit");
+            return;
+        }
+        UUID uuid = entity.getUniqueId();
+        if (!seen.add(uuid)) return;
+        if (entity.getScoreboardTags().contains(PlayerSitService.PLAYERSIT_ENTITY_TAG)) {
+            rememberHelperLocation(uuid, entity.getLocation());
+            helperIds.add(uuid);
+        }
+        for (Entity passenger : entity.getPassengers()) {
+            collectPlayerSitHelpers(passenger, seen, depth + 1, helperIds, unavailableReason);
+        }
+    }
+
+    private void requestRegions(String id, Player first, String firstName, Player second, String secondName) {
+        if (first == second) {
+            throw new IllegalArgumentException("two distinct player sessions are required");
+        }
+
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        AtomicReferenceArray<RegionObservation> observations = new AtomicReferenceArray<>(2);
+        AtomicIntegerArray completed = new AtomicIntegerArray(2);
+        AtomicInteger remaining = new AtomicInteger(2);
+        scheduleRegionObservation(id, first, firstName, 0, barrier, observations, completed, remaining);
+        scheduleRegionObservation(id, second, secondName, 1, barrier, observations, completed, remaining);
+    }
+
+    private void scheduleRegionObservation(
+            String id,
+            Player player,
+            String playerName,
+            int index,
+            CyclicBarrier barrier,
+            AtomicReferenceArray<RegionObservation> observations,
+            AtomicIntegerArray completed,
+            AtomicInteger remaining) {
+        EntityScheduler scheduler = player.getScheduler();
+        ScheduledTask scheduled = scheduler.run(this, ignored -> {
+            boolean owned = getServer().isOwnedByCurrentRegion(player);
+            int chunkX = 0;
+            int chunkZ = 0;
+            int pingMs = -1;
+            if (owned) {
+                Location location = player.getLocation();
+                chunkX = location.getBlockX() >> 4;
+                chunkZ = location.getBlockZ() >> 4;
+                pingMs = player.getPing();
+            }
+            boolean barrierPassed = false;
+            try {
+                barrier.await(REGION_BARRIER_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                barrierPassed = true;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (BrokenBarrierException | TimeoutException ignoredBarrier) {
+                // A failed barrier is recorded as a failed assertion in the result.
+            }
+            finishRegionObservation(id, index, new RegionObservation(
+                    playerName,
+                    Thread.currentThread().getName(),
+                    Thread.currentThread().getId(),
+                    owned,
+                    barrierPassed,
+                    chunkX,
+                    chunkZ,
+                    pingMs,
+                    false), observations, completed, remaining);
+        }, () -> finishRegionObservation(id, index, RegionObservation.retired(playerName), observations, completed, remaining));
+
+        if (scheduled == null) {
+            finishRegionObservation(id, index, RegionObservation.retired(playerName), observations, completed, remaining);
+        }
+    }
+
+    private void finishRegionObservation(
+            String id,
+            int index,
+            RegionObservation observation,
+            AtomicReferenceArray<RegionObservation> observations,
+            AtomicIntegerArray completed,
+            AtomicInteger remaining) {
+        if (!completed.compareAndSet(index, 0, 1)) {
+            return;
+        }
+        observations.set(index, observation);
+        if (remaining.decrementAndGet() == 0) {
+            results.put(id, regionResultJson(observations.get(0), observations.get(1)));
+        }
+    }
+
+    private void runOnEntity(Player player, String id, ResultSupplier supplier, String action) {
+        EntityScheduler scheduler = player.getScheduler();
+        ScheduledTask scheduled = scheduler.run(this, ignored -> {
+            try {
+                if (!getServer().isOwnedByCurrentRegion(player)) {
+                    results.put(id, "{\"status\":\"failed\",\"reason\":\"entity scheduler did not own player\"}");
+                    return;
+                }
+                results.put(id, supplier.get());
+            } catch (Throwable throwable) {
+                results.put(id, failureJson(action, throwable));
+            }
+        }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired\"}"));
+        if (scheduled == null) {
+            results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired before scheduling\"}");
+        }
+    }
+
+    private Player requirePlayer(String name) {
+        Player player = sessions.get(key(name));
+        if (player == null) {
+            throw new IllegalArgumentException("player is not in a tracked session: " + name);
+        }
+        return player;
+    }
+
+    private String statusJson() {
+        Plugin gsit = getServer().getPluginManager().getPlugin("GSit");
+        return "{\"status\":\"ready\",\"server\":" + quote(getServer().getName())
+                + ",\"gsitEnabled\":" + (gsit != null && gsit.isEnabled())
+                + ",\"players\":" + sessions.size() + "}";
+    }
+
+    private String sessionsJson() {
+        List<String> names = new ArrayList<>();
+        names.addAll(sessionNames.values());
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        StringBuilder json = new StringBuilder("{\"status\":\"complete\",\"players\":[");
+        for (int index = 0; index < names.size(); index++) {
+            if (index > 0) json.append(',');
+            json.append(quote(names.get(index)));
+        }
+        return json.append("]}").toString();
+    }
+
+    private String eventsJson() {
+        List<EventRecord> ordered = events.stream()
+                .sorted(Comparator.comparingLong(EventRecord::atNanos))
+                .toList();
+        StringBuilder json = new StringBuilder("{\"status\":\"complete\",\"events\":[");
+        for (int index = 0; index < ordered.size(); index++) {
+            if (index > 0) json.append(',');
+            EventRecord event = ordered.get(index);
+            json.append("{\"type\":").append(quote(event.type()))
+                    .append(",\"subject\":").append(quote(event.subject()))
+                    .append(",\"related\":").append(nullableQuote(event.related()))
+                    .append(",\"reason\":").append(nullableQuote(event.reason()))
+                    .append(",\"atNanos\":").append(event.atNanos())
+                    .append(",\"thread\":").append(quote(event.thread()))
+                    .append(",\"threadId\":").append(event.threadId()).append('}');
+        }
+        return json.append("]}").toString();
+    }
+
+    private String stateJson(Player player) {
+        Location location = player.getLocation();
+        Entity vehicle = player.getVehicle();
+        boolean vehicleOwned = vehicle != null && getServer().isOwnedByCurrentRegion(vehicle);
+        boolean tracked = GSitMain.getInstance().getPlayerSitService().isPlayerInPlayerSitStack(player);
+        Entity root = vehicleOwned ? vehicle : player;
+        return "{\"status\":\"complete\",\"player\":" + quote(player.getName())
+                + ",\"uuid\":" + quote(player.getUniqueId().toString())
+                + ",\"online\":" + player.isOnline()
+                + ",\"vehicle\":" + (vehicleOwned ? quote(vehicle.getUniqueId().toString()) : "null")
+                + ",\"vehicleObservation\":" + quote(vehicle == null ? "none" : vehicleOwned ? "owned" : "unavailable-cross-region")
+                + ",\"vehiclePassengerCheck\":" + (vehicleOwned ? Boolean.toString(vehicle.getPassengers().contains(player)) : "null")
+                + ",\"playerSitTracked\":" + tracked
+                + ",\"onGround\":" + player.isOnGround()
+                + ",\"gliding\":" + player.isGliding()
+                + ",\"ownedByCurrentRegion\":" + getServer().isOwnedByCurrentRegion(player)
+                + ",\"pingMs\":" + player.getPing()
+                + ",\"thread\":" + quote(Thread.currentThread().getName())
+                + ",\"threadId\":" + Thread.currentThread().getId()
+                + ",\"location\":{\"world\":" + quote(location.getWorld().getName())
+                + ",\"x\":" + location.getX() + ",\"y\":" + location.getY()
+                + ",\"z\":" + location.getZ()
+                + ",\"chunkX\":" + (location.getBlockX() >> 4)
+                + ",\"chunkZ\":" + (location.getBlockZ() >> 4) + "}"
+                + ",\"passengerTree\":" + entityTreeJson(root, new HashSet<>(), 0) + "}";
+    }
+
+    private String entityTreeJson(Entity entity, Set<UUID> seen, int depth) {
+        if (!getServer().isOwnedByCurrentRegion(entity)) {
+            return "{\"observation\":\"unavailable-cross-region\",\"passengers\":[]}";
+        }
+        UUID uuid = entity.getUniqueId();
+        if (depth > 16 || !seen.add(uuid)) {
+            return "{\"cycleOrDepthLimit\":true}";
+        }
+        List<String> passengerJson = new ArrayList<>();
+        for (Entity passenger : entity.getPassengers()) {
+            passengerJson.add(entityTreeJson(passenger, seen, depth + 1));
+        }
+        List<String> tags = entity.getScoreboardTags().stream().sorted().map(FoliaProbePlugin::quote).toList();
+        return "{\"uuid\":" + quote(uuid.toString())
+                + ",\"type\":" + quote(entity.getType().name())
+                + ",\"name\":" + nullableQuote(entity.getCustomName())
+                + ",\"tags\":[" + String.join(",", tags) + "]"
+                + ",\"passengers\":[" + String.join(",", passengerJson) + "]}";
+    }
+
+    private Boolean containsPassenger(Entity root, UUID wanted, Set<UUID> seen, int depth) {
+        if (!getServer().isOwnedByCurrentRegion(root)) return null;
+        UUID uuid = root.getUniqueId();
+        if (depth > 16 || !seen.add(uuid)) return false;
+        if (uuid.equals(wanted)) return true;
+        boolean unavailable = false;
+        for (Entity passenger : root.getPassengers()) {
+            Boolean found = containsPassenger(passenger, wanted, seen, depth + 1);
+            if (Boolean.TRUE.equals(found)) return true;
+            unavailable |= found == null;
+        }
+        return unavailable ? null : false;
+    }
+
+    private static String nullableBoolean(Boolean value) {
+        return value == null ? "null" : value.toString();
+    }
+
+    private String regionResultJson(RegionObservation first, RegionObservation second) {
+        int chunkDistance = first == null || second == null ? 0
+                : Math.max(Math.abs(first.chunkX() - second.chunkX()), Math.abs(first.chunkZ() - second.chunkZ()));
+        boolean ok = first != null && second != null
+                && first.owned() && second.owned()
+                && first.barrierPassed() && second.barrierPassed()
+                && first.threadId() != second.threadId()
+                && chunkDistance >= 128;
+        return "{\"status\":\"complete\",\"ok\":" + ok
+                + ",\"chunkDistance\":" + chunkDistance
+                + ",\"first\":" + first.json()
+                + ",\"second\":" + second.json() + "}";
+    }
+
+    private static String acceptedJson(String id) {
+        return "{\"status\":\"scheduled\",\"id\":" + quote(id) + "}";
+    }
+
+    private static String pendingJson(String id) {
+        return "{\"status\":\"pending\",\"id\":" + quote(id) + "}";
+    }
+
+    private static String failureJson(String action, Throwable throwable) {
+        String message = throwable.getMessage() == null ? throwable.getClass().getName() : throwable.getMessage();
+        return "{\"status\":\"failed\",\"action\":" + quote(action)
+                + ",\"exception\":" + quote(throwable.getClass().getName())
+                + ",\"message\":" + quote(message) + "}";
+    }
+
+    private void record(String type, String subject, String related, String reason) {
+        Thread thread = Thread.currentThread();
+        events.add(new EventRecord(type, subject, related, reason, System.nanoTime(), thread.getName(), thread.getId()));
+    }
+
+    private void recordPlayerEvent(String type, Player player, String related, String reason) {
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            record(type, "<unobserved>", null, "player is not owned by event region");
+            return;
+        }
+        record(type, player.getName(), related, reason);
+    }
+
+    private void remember(Player player) {
+        sessions.put(key(player.getName()), player);
+        sessionNames.put(key(player.getName()), player.getName());
+    }
+
+    private static String key(String name) {
+        return name.toLowerCase(Locale.ROOT);
+    }
+
+    private static void requireArgs(String[] args, int count) {
+        if (args.length != count) throw new IllegalArgumentException("wrong argument count");
+    }
+
+    private static String nullableQuote(String value) {
+        return value == null ? "null" : quote(value);
+    }
+
+    private static String quote(String value) {
+        if (value == null) return "null";
+        StringBuilder escaped = new StringBuilder(value.length() + 2).append('"');
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            switch (character) {
+                case '"' -> escaped.append("\\\"");
+                case '\\' -> escaped.append("\\\\");
+                case '\b' -> escaped.append("\\b");
+                case '\f' -> escaped.append("\\f");
+                case '\n' -> escaped.append("\\n");
+                case '\r' -> escaped.append("\\r");
+                case '\t' -> escaped.append("\\t");
+                default -> {
+                    if (character < 0x20) {
+                        escaped.append(String.format(Locale.ROOT, "\\u%04x", (int) character));
+                    } else {
+                        escaped.append(character);
+                    }
+                }
+            }
+        }
+        return escaped.append('"').toString();
+    }
+
+    @FunctionalInterface
+    private interface ResultSupplier {
+        String get() throws Exception;
+    }
+
+    private record EventRecord(String type, String subject, String related, String reason, long atNanos, String thread, long threadId) { }
+
+    private record HelperLocation(World world, int chunkX, int chunkZ, boolean stopObserved) { }
+
+    private record HelperCapture(List<UUID> helperIds, String unavailableReason) { }
+
+    private record PlayerSitHelperGroup(Set<UUID> participants, List<UUID> helperIds) { }
+
+    private final class SitOverlap {
+        private final String id;
+        private final String first;
+        private final String second;
+        private final CyclicBarrier creationEntryBarrier = new CyclicBarrier(2);
+        private final CyclicBarrier postEventBarrier = new CyclicBarrier(2);
+        private final AtomicReferenceArray<OperationEntry> entries = new AtomicReferenceArray<>(2);
+        private final AtomicReferenceArray<SitObservation> observations = new AtomicReferenceArray<>(2);
+        private final AtomicInteger remaining = new AtomicInteger(2);
+        private final AtomicBoolean resultWritten = new AtomicBoolean();
+
+        private SitOverlap(String id, String first, String second) {
+            this.id = id;
+            this.first = key(first);
+            this.second = key(second);
+        }
+
+        private int indexFor(String player) {
+            String playerKey = key(player);
+            return playerKey.equals(first) ? 0 : playerKey.equals(second) ? 1 : -1;
+        }
+
+        private void arriveBefore(String player, String thread, long threadId) {
+            int index = indexFor(player);
+            if (index < 0 || entries.get(index) != null || resultWritten.get()) return;
+
+            long enteredAt = System.nanoTime();
+            boolean barrierPassed = await(creationEntryBarrier);
+            long releasedAt = System.nanoTime();
+            OperationEntry entry = new OperationEntry(player, thread, threadId, enteredAt, releasedAt, barrierPassed);
+            if (!entries.compareAndSet(index, null, entry)) return;
+            publishProgress();
+            if (!barrierPassed) unavailable("real sit creation paths did not reach PreEntitySitEvent together within the bounded proof");
+        }
+
+        private boolean await(CyclicBarrier barrier) {
+            try {
+                barrier.await(REGION_BARRIER_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                return true;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (BrokenBarrierException | TimeoutException ignoredBarrier) {
+                // This bounded wait is armed only around the two real test commands.
+            }
+            return false;
+        }
+
+        private void unavailable(String reason) {
+            if (resultWritten.compareAndSet(false, true)) {
+                results.put(id, "{\"status\":\"blocked\",\"reason\":" + quote(reason)
+                        + ",\"firstEntry\":" + entryJson(0)
+                        + ",\"secondEntry\":" + entryJson(1)
+                        + ",\"first\":" + observationJson(0)
+                        + ",\"second\":" + observationJson(1) + "}");
+            }
+            sitOverlap.compareAndSet(this, null);
+        }
+
+        private String entryJson(int index) {
+            OperationEntry entry = entries.get(index);
+            return entry == null ? "null" : entry.json();
+        }
+
+        private String observationJson(int index) {
+            SitObservation observation = observations.get(index);
+            return observation == null ? "null" : observation.json();
+        }
+
+        private void publishProgress() {
+            String progress = "{\"status\":\"pending\",\"firstEntry\":" + entryJson(0)
+                    + ",\"secondEntry\":" + entryJson(1)
+                    + ",\"first\":" + observationJson(0)
+                    + ",\"second\":" + observationJson(1) + "}";
+            results.compute(id, (ignored, prior) -> resultWritten.get() ? prior : progress);
+        }
+
+        private void arrive(String player, boolean owned, String thread, long threadId, String helperId) {
+            int index = indexFor(player);
+            if (index < 0 || observations.get(index) != null || resultWritten.get()) return;
+
+            long enteredAt = System.nanoTime();
+            boolean barrierPassed = await(postEventBarrier);
+            long exitedAt = System.nanoTime();
+            SitObservation observation = new SitObservation(player, thread, threadId, owned, helperId, enteredAt, exitedAt, barrierPassed);
+            if (!observations.compareAndSet(index, null, observation)) return;
+
+            if (!barrierPassed) {
+                unavailable("both GSit post-event callbacks did not overlap within the bounded proof");
+                return;
+            }
+
+            if (remaining.decrementAndGet() == 0 && resultWritten.compareAndSet(false, true)) {
+                OperationEntry firstEntry = entries.get(0);
+                OperationEntry secondEntry = entries.get(1);
+                SitObservation firstObservation = observations.get(0);
+                SitObservation secondObservation = observations.get(1);
+                if (firstEntry == null || secondEntry == null || !firstEntry.barrierPassed() || !secondEntry.barrierPassed()) {
+                    results.put(id, "{\"status\":\"blocked\",\"reason\":\"pre-creation ownership or bounded entry proof was incomplete\"}");
+                    sitOverlap.compareAndSet(this, null);
+                    return;
+                }
+                long entryOverlapNanos = Math.min(firstEntry.releasedAt(), secondEntry.releasedAt())
+                        - Math.max(firstEntry.enteredAt(), secondEntry.enteredAt());
+                long postEventOverlapNanos = Math.min(firstObservation.exitedAt(), secondObservation.exitedAt())
+                        - Math.max(firstObservation.enteredAt(), secondObservation.enteredAt());
+                long operationLifetimeOverlapNanos = Math.min(firstObservation.exitedAt(), secondObservation.exitedAt())
+                        - Math.max(firstEntry.enteredAt(), secondEntry.enteredAt());
+                boolean ok = entryOverlapNanos > 0 && operationLifetimeOverlapNanos > 0 && postEventOverlapNanos > 0
+                        && firstEntry.threadId() != secondEntry.threadId()
+                        && firstObservation.owned() && secondObservation.owned()
+                        && firstObservation.threadId() != secondObservation.threadId();
+                results.put(id, "{\"status\":\"complete\",\"ok\":" + ok
+                        + ",\"preCreationEntryOverlapNanos\":" + entryOverlapNanos
+                        + ",\"creationPathLifetimeOverlapNanos\":" + operationLifetimeOverlapNanos
+                        + ",\"postEventCallbackOverlapNanos\":" + postEventOverlapNanos
+                        + ",\"criticalWritesObserved\":false"
+                        + ",\"firstEntry\":" + firstEntry.json()
+                        + ",\"secondEntry\":" + secondEntry.json()
+                        + ",\"first\":" + firstObservation.json()
+                        + ",\"second\":" + secondObservation.json() + "}");
+                sitOverlap.compareAndSet(this, null);
+            } else {
+                publishProgress();
+            }
+        }
+    }
+
+    private record OperationEntry(String player, String thread, long threadId, long enteredAt, long releasedAt,
+                                  boolean barrierPassed) {
+        String json() {
+            return "{\"player\":" + quote(player)
+                    + ",\"thread\":" + quote(thread)
+                    + ",\"threadId\":" + threadId
+                    + ",\"enteredAtNanos\":" + enteredAt
+                    + ",\"releasedAtNanos\":" + releasedAt
+                    + ",\"barrierPassed\":" + barrierPassed + "}";
+        }
+    }
+
+    private record SitObservation(String player, String thread, long threadId, boolean owned, String helperId,
+                                  long enteredAt, long exitedAt, boolean barrierPassed) {
+        String json() {
+            return "{\"player\":" + quote(player)
+                    + ",\"thread\":" + quote(thread)
+                    + ",\"threadId\":" + threadId
+                    + ",\"ownedByCurrentRegion\":" + owned
+                    + ",\"helperUuid\":" + nullableQuote(helperId)
+                    + ",\"enteredAtNanos\":" + enteredAt
+                    + ",\"exitedAtNanos\":" + exitedAt
+                    + ",\"barrierPassed\":" + barrierPassed + "}";
+        }
+    }
+
+    private record RegionObservation(
+            String player,
+            String thread,
+            long threadId,
+            boolean owned,
+            boolean barrierPassed,
+            int chunkX,
+            int chunkZ,
+            int pingMs,
+            boolean retired) {
+
+        static RegionObservation retired(String player) {
+            return new RegionObservation(player, "", -1, false, false, 0, 0, -1, true);
+        }
+
+        String json() {
+            return "{\"player\":" + quote(player)
+                    + ",\"thread\":" + quote(thread)
+                    + ",\"threadId\":" + threadId
+                    + ",\"ownedByCurrentRegion\":" + owned
+                    + ",\"barrierPassed\":" + barrierPassed
+                    + ",\"chunkX\":" + chunkX
+                    + ",\"chunkZ\":" + chunkZ
+                    + ",\"pingMs\":" + pingMs
+                    + ",\"retired\":" + retired + "}";
+        }
+    }
+}

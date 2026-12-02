@@ -25,6 +25,10 @@ Run the `gradlew build` command.
 
 The final `GSit-x.x-x.jar` file will be in the [`build/libs`](./build/libs) folder.
 
+### Paper and Folia integration checks
+
+See the [integration harness guide](./integration/folia/README.md) for the pinned 26.3 server builds, local build command, and explicit EULA opt-in required to run disposable Docker servers.
+
 ## Pull requests
 
 You can create a pull request to submit your code to this repository: [Pull requests](https://github.com/gecolay/GSit/pulls)

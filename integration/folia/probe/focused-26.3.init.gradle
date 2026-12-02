@@ -1,0 +1,14 @@
+// Keep the test probe's build outputs beside the focused GSit test artifact.
+def probeOutput
+gradle.settingsEvaluated { settings ->
+    probeOutput = new File(settings.settingsDir, '../build/focused-26.3/probe').canonicalFile
+}
+gradle.beforeProject { project ->
+    project.layout.buildDirectory.set(probeOutput)
+}
+
+gradle.afterProject { project, state ->
+    project.tasks.named('jar').configure {
+        archiveFileName.set('gsit-folia-probe-26.3-test-fixture.jar')
+    }
+}

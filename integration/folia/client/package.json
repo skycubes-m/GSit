@@ -1,0 +1,16 @@
+{
+  "name": "gsit-folia-integration-client",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "minecraft-data": "3.109.0",
+    "minecraft-protocol": "https://codeload.github.com/suisarbre/node-minecraft-protocol/tar.gz/3473413d32ee09af55aa77579000391be3bb9753",
+    "rcon-client": "5.0.0"
+  },
+  "overrides": {
+    "minecraft-data": "$minecraft-data"
+  }
+}
