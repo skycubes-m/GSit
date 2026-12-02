@@ -5,6 +5,7 @@ import dev.geco.gsit.api.event.EntitySitEvent;
 import dev.geco.gsit.api.event.EntityStopSitEvent;
 import dev.geco.gsit.api.event.GSitLoadedEvent;
 import dev.geco.gsit.api.event.GSitReloadEvent;
+import dev.geco.gsit.api.event.PreEntitySitEvent;
 import dev.geco.gsit.api.event.PlayerCrawlEvent;
 import dev.geco.gsit.api.event.PlayerPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerPoseEvent;
@@ -144,6 +145,17 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         if (helperLocations.containsKey(uuid)) {
             helperRemovalCauses.put(uuid, event.getCause().name());
         }
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPreEntitySit(PreEntitySitEvent event) {
+        SitOverlap overlap = sitOverlap.get();
+        if (overlap == null || !(event.getEntity() instanceof Player player)) return;
+        if (!getServer().isOwnedByCurrentRegion(player)) {
+            overlap.unavailable("PreEntitySitEvent player ownership could not be confirmed");
+            return;
+        }
+        overlap.arriveBefore(player.getName(), Thread.currentThread().getName(), Thread.currentThread().getId());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -779,7 +791,9 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         private final String id;
         private final String first;
         private final String second;
-        private final CyclicBarrier barrier = new CyclicBarrier(2);
+        private final CyclicBarrier creationEntryBarrier = new CyclicBarrier(2);
+        private final CyclicBarrier postEventBarrier = new CyclicBarrier(2);
+        private final AtomicReferenceArray<OperationEntry> entries = new AtomicReferenceArray<>(2);
         private final AtomicReferenceArray<SitObservation> observations = new AtomicReferenceArray<>(2);
         private final AtomicInteger remaining = new AtomicInteger(2);
         private final AtomicBoolean resultWritten = new AtomicBoolean();
@@ -790,46 +804,100 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             this.second = key(second);
         }
 
-        private void arrive(String player, boolean owned, String thread, long threadId, String helperId) {
+        private int indexFor(String player) {
             String playerKey = key(player);
-            int index = playerKey.equals(first) ? 0 : playerKey.equals(second) ? 1 : -1;
-            if (index < 0 || observations.get(index) != null) return;
+            return playerKey.equals(first) ? 0 : playerKey.equals(second) ? 1 : -1;
+        }
+
+        private void arriveBefore(String player, String thread, long threadId) {
+            int index = indexFor(player);
+            if (index < 0 || entries.get(index) != null || resultWritten.get()) return;
 
             long enteredAt = System.nanoTime();
-            boolean barrierPassed = false;
+            boolean barrierPassed = await(creationEntryBarrier);
+            long releasedAt = System.nanoTime();
+            OperationEntry entry = new OperationEntry(player, thread, threadId, enteredAt, releasedAt, barrierPassed);
+            if (!entries.compareAndSet(index, null, entry)) return;
+            if (!barrierPassed) unavailable("real sit creation paths did not reach PreEntitySitEvent together within the bounded proof");
+        }
+
+        private boolean await(CyclicBarrier barrier) {
             try {
                 barrier.await(REGION_BARRIER_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-                barrierPassed = true;
+                return true;
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (BrokenBarrierException | TimeoutException ignoredBarrier) {
-                // This bounded wait is only armed around the two real GSit start events.
+                // This bounded wait is armed only around the two real test commands.
             }
+            return false;
+        }
+
+        private void unavailable(String reason) {
+            if (resultWritten.compareAndSet(false, true)) {
+                results.put(id, "{\"status\":\"blocked\",\"reason\":" + quote(reason) + "}");
+            }
+            sitOverlap.compareAndSet(this, null);
+        }
+
+        private void arrive(String player, boolean owned, String thread, long threadId, String helperId) {
+            int index = indexFor(player);
+            if (index < 0 || observations.get(index) != null || resultWritten.get()) return;
+
+            long enteredAt = System.nanoTime();
+            boolean barrierPassed = await(postEventBarrier);
             long exitedAt = System.nanoTime();
             SitObservation observation = new SitObservation(player, thread, threadId, owned, helperId, enteredAt, exitedAt, barrierPassed);
             if (!observations.compareAndSet(index, null, observation)) return;
 
             if (!barrierPassed) {
-                if (resultWritten.compareAndSet(false, true)) {
-                    results.put(id, "{\"status\":\"failed\",\"reason\":\"both GSit sit-start events did not overlap within the bounded proof\",\"observed\":" + observation.json() + "}");
-                }
-                sitOverlap.compareAndSet(this, null);
+                unavailable("both GSit post-event callbacks did not overlap within the bounded proof");
                 return;
             }
 
             if (remaining.decrementAndGet() == 0 && resultWritten.compareAndSet(false, true)) {
+                OperationEntry firstEntry = entries.get(0);
+                OperationEntry secondEntry = entries.get(1);
                 SitObservation firstObservation = observations.get(0);
                 SitObservation secondObservation = observations.get(1);
-                long overlapNanos = Math.min(firstObservation.exitedAt(), secondObservation.exitedAt())
+                if (firstEntry == null || secondEntry == null || !firstEntry.barrierPassed() || !secondEntry.barrierPassed()) {
+                    results.put(id, "{\"status\":\"blocked\",\"reason\":\"pre-creation ownership or bounded entry proof was incomplete\"}");
+                    sitOverlap.compareAndSet(this, null);
+                    return;
+                }
+                long entryOverlapNanos = Math.min(firstEntry.releasedAt(), secondEntry.releasedAt())
+                        - Math.max(firstEntry.enteredAt(), secondEntry.enteredAt());
+                long postEventOverlapNanos = Math.min(firstObservation.exitedAt(), secondObservation.exitedAt())
                         - Math.max(firstObservation.enteredAt(), secondObservation.enteredAt());
-                boolean ok = overlapNanos > 0 && firstObservation.owned() && secondObservation.owned()
+                long operationLifetimeOverlapNanos = Math.min(firstObservation.exitedAt(), secondObservation.exitedAt())
+                        - Math.max(firstEntry.enteredAt(), secondEntry.enteredAt());
+                boolean ok = entryOverlapNanos > 0 && operationLifetimeOverlapNanos > 0 && postEventOverlapNanos > 0
+                        && firstEntry.threadId() != secondEntry.threadId()
+                        && firstObservation.owned() && secondObservation.owned()
                         && firstObservation.threadId() != secondObservation.threadId();
                 results.put(id, "{\"status\":\"complete\",\"ok\":" + ok
-                        + ",\"overlapNanos\":" + overlapNanos
+                        + ",\"preCreationEntryOverlapNanos\":" + entryOverlapNanos
+                        + ",\"creationPathLifetimeOverlapNanos\":" + operationLifetimeOverlapNanos
+                        + ",\"postEventCallbackOverlapNanos\":" + postEventOverlapNanos
+                        + ",\"criticalWritesObserved\":false"
+                        + ",\"firstEntry\":" + firstEntry.json()
+                        + ",\"secondEntry\":" + secondEntry.json()
                         + ",\"first\":" + firstObservation.json()
                         + ",\"second\":" + secondObservation.json() + "}");
                 sitOverlap.compareAndSet(this, null);
             }
+        }
+    }
+
+    private record OperationEntry(String player, String thread, long threadId, long enteredAt, long releasedAt,
+                                  boolean barrierPassed) {
+        String json() {
+            return "{\"player\":" + quote(player)
+                    + ",\"thread\":" + quote(thread)
+                    + ",\"threadId\":" + threadId
+                    + ",\"enteredAtNanos\":" + enteredAt
+                    + ",\"releasedAtNanos\":" + releasedAt
+                    + ",\"barrierPassed\":" + barrierPassed + "}";
         }
     }
 

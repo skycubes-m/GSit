@@ -8,7 +8,7 @@ repositories {
 }
 
 val gsitJarPath = providers.gradleProperty("gsitJar")
-    .orElse(layout.projectDirectory.file("../../../build/libs/GSit-3.8.0.jar").asFile.absolutePath)
+    .orElse(layout.projectDirectory.file("../build/focused-26.3/root/libs/GSit-3.8.0-26.3-test-fixture.jar").asFile.absolutePath)
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:26.3.build.273-stable")
@@ -20,5 +20,5 @@ java {
 }
 
 tasks.jar {
-    archiveFileName.set("gsit-folia-probe.jar")
+    archiveFileName.set("gsit-folia-probe-26.3-test-fixture.jar")
 }

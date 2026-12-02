@@ -1,3 +1,13 @@
+// Keep every Gradle output for this focused build outside the normal release build tree.
+def focusedOutputRoot
+gradle.settingsEvaluated { settings ->
+    focusedOutputRoot = new File(settings.settingsDir, 'integration/folia/build/focused-26.3').canonicalFile
+}
+gradle.beforeProject { project ->
+    def projectOutput = project.path == ':' ? 'root' : project.path.substring(1).replace(':', '/')
+    project.layout.buildDirectory.set(new File(focusedOutputRoot, projectOutput))
+}
+
 // The integration fixture loads only the modules needed by the pinned 26.3 test server.
 gradle.afterProject { project, state ->
     if (project.path == ':') {
@@ -8,5 +18,8 @@ gradle.afterProject { project, state ->
                 && !includedModules.contains(dependency.path)
         }
         excluded.each { dependency -> api.dependencies.remove(dependency) }
+        project.tasks.named('shadowJarDev').configure {
+            archiveFileName.set("GSit-${project.version}-26.3-test-fixture.jar")
+        }
     }
 }

@@ -2,12 +2,13 @@ import { createHash, randomBytes } from 'node:crypto'
 import { spawn, execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import readline from 'node:readline'
+import { ARTIFACT_KIND, createArtifactManifest, validateArtifactManifest, writeArtifactManifest } from './artifact-manifest.mjs'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repositoryRoot = resolve(scriptDir, '../..')
@@ -68,7 +69,7 @@ function parseArguments(args) {
 function printHelp() {
   process.stdout.write('Usage: run.sh --build-only | --accept-eula [--reuse-artifacts] [--include-reload-repro] [--platform paper|folia|both]\n')
   process.stdout.write('Server artifacts are downloaded only after the explicit EULA flag is supplied.\n')
-  process.stdout.write('--reuse-artifacts requires the focused GSit 26.3 test JAR and probe JAR to already exist.\n')
+  process.stdout.write('--reuse-artifacts requires both focused test JARs and a source-matching artifact manifest.\n')
   process.stdout.write('--include-reload-repro runs the separate active-session reload regression scenario.\n')
 }
 
@@ -78,6 +79,7 @@ function run(command, args, options = {}) {
     encoding: options.encoding ?? 'utf8',
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     timeout: options.timeout ?? 120_000,
+    maxBuffer: options.maxBuffer ?? 1_048_576,
     env: process.env
   })
   return typeof output === 'string' ? output.trim() : ''
@@ -106,15 +108,26 @@ class MinecraftRconClient {
 }
 
 async function buildArtifacts(reuseArtifacts) {
-  const gsitJar = join(repositoryRoot, 'build/libs/GSit-3.8.0.jar')
-  const probeJar = join(scriptDir, 'probe/build/libs/gsit-folia-probe.jar')
+  const outputDirectory = join(scriptDir, 'build/focused-26.3')
+  const gsitJar = join(outputDirectory, 'root/libs/GSit-3.8.0-26.3-test-fixture.jar')
+  const probeJar = join(outputDirectory, 'probe/libs/gsit-folia-probe-26.3-test-fixture.jar')
+  const manifestPath = join(outputDirectory, 'artifact-manifest.json')
+  const sourceRevision = run('git', ['rev-parse', 'HEAD'])
   if (reuseArtifacts) {
-    for (const artifact of [gsitJar, probeJar]) {
-      try {
-        await access(artifact)
-      } catch {
-        throw new Error(`--reuse-artifacts requires this prebuilt artifact: ${artifact}`)
-      }
+    process.stdout.write('Validating focused test artifacts against the current source revision and build inputs...\n')
+    const verified = await validateArtifactManifest({
+      manifestPath,
+      repositoryRoot,
+      sourceRevision,
+      artifacts: { gsit: gsitJar, probe: probeJar }
+    })
+    return {
+      gsitJar,
+      probeJar,
+      gsitSha256: verified.gsitSha256,
+      probeSha256: verified.probeSha256,
+      artifactKind: verified.artifactKind,
+      sourceRevision
     }
   } else {
     const initScript = join(scriptDir, 'focused-26.3.init.gradle')
@@ -130,16 +143,25 @@ async function buildArtifacts(reuseArtifacts) {
     ], { stdio: 'inherit', timeout: 1_200_000 })
     process.stdout.write('Building the disposable server probe...\n')
     run('./gradlew', [
+      '--init-script', join(scriptDir, 'probe/focused-26.3.init.gradle'),
       '-p', join(scriptDir, 'probe'), 'build', `-PgsitJar=${gsitJar}`,
       '--no-configuration-cache', '--no-parallel', '--max-workers=2', '--console=plain'
     ], { stdio: 'inherit', timeout: 600_000 })
   }
+  const manifest = await createArtifactManifest({
+    repositoryRoot,
+    sourceRevision,
+    artifacts: { gsit: gsitJar, probe: probeJar }
+  })
+  await writeArtifactManifest(manifestPath, manifest)
+  process.stdout.write(`Wrote focused artifact manifest for ${sourceRevision} (${manifest.sourceFileCount} relevant inputs).\n`)
   return {
     gsitJar,
     probeJar,
-    gsitSha256: await sha256(gsitJar),
-    probeSha256: await sha256(probeJar),
-    artifactKind: 'focused-26.3-test-fixture'
+    gsitSha256: manifest.artifacts.gsit.sha256,
+    probeSha256: manifest.artifacts.probe.sha256,
+    artifactKind: ARTIFACT_KIND,
+    sourceRevision
   }
 }
 
@@ -375,11 +397,26 @@ function hasPacketFlag(flags, name) {
 
 function reloadOwnershipFailure(logs) {
   const lines = logs.split('\n')
-  const exceptionIndex = lines.findIndex(line => line.includes('IllegalStateException: Thread failed main thread check: Cannot read world asynchronously'))
-  if (exceptionIndex < 0) return null
-  const frameIndex = lines.findIndex((line, index) => index > exceptionIndex && line.includes('SitService.handleSafeSeatDismount'))
-  if (frameIndex < 0) return null
-  return lines.slice(exceptionIndex, frameIndex + 1).join('\n').slice(0, 3_000)
+  for (let exceptionIndex = 0; exceptionIndex < lines.length; exceptionIndex++) {
+    if (!lines[exceptionIndex].includes('IllegalStateException: Thread failed main thread check: Cannot read world asynchronously')) continue
+    const stackEnd = Math.min(lines.length, exceptionIndex + 81)
+    for (let frameIndex = exceptionIndex + 1; frameIndex < stackEnd; frameIndex++) {
+      if (lines[frameIndex].includes('IllegalStateException:')) break
+      if (lines[frameIndex].includes('SitService.handleSafeSeatDismount')) {
+        return lines.slice(exceptionIndex, frameIndex + 1).join('\n').slice(0, 3_000)
+      }
+    }
+  }
+  return null
+}
+
+function appendedLogLines(before, after) {
+  const beforeLines = before.split('\n').filter(Boolean)
+  const afterLines = after.split('\n').filter(Boolean)
+  if (afterLines.length < beforeLines.length || beforeLines.some((line, index) => afterLines[index] !== line)) {
+    throw new ScenarioBlocked('Docker log boundary changed during the reload repro; new log evidence cannot be attributed safely')
+  }
+  return afterLines.slice(beforeLines.length).join('\n')
 }
 
 async function executePlatform(platform, jars, options) {
@@ -470,7 +507,12 @@ async function executePlatform(platform, jars, options) {
   const probe = async text => parseJsonFromRcon(await command(`gsit-probe ${text}`), `gsit-probe ${text}`)
   const awaitProbeResult = async id => waitFor(`probe action ${id}`, async () => {
     const result = await probe(`result ${id}`)
-    if (result.status === 'failed') throw new Error(`probe action ${id} failed: ${JSON.stringify(result)}`)
+    if (result.status === 'failed') {
+      if (/not owned by the same region|entity retired|did not own player/i.test(result.reason ?? '')) {
+        throw new ScenarioBlocked(`probe state could not be safely observed: ${JSON.stringify(result)}`)
+      }
+      throw new Error(`probe action ${id} failed: ${JSON.stringify(result)}`)
+    }
     return result.status === 'pending' || result.status === 'scheduled' ? null : result
   }, 15_000)
 
@@ -534,6 +576,10 @@ async function executePlatform(platform, jars, options) {
 
   const scheduleStateUntil = async (name, predicate, description, duration = 30_000) => waitFor(description, async () => {
     const state = await captureState(name)
+    if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
+      || treeHasUnavailableEntity(state.passengerTree)) {
+      throw new ScenarioBlocked(`${description}: the owner-region probe could not safely observe the player state`)
+    }
     return predicate(state) ? state : null
   }, duration)
 
@@ -735,6 +781,9 @@ async function executePlatform(platform, jars, options) {
       const started = await probe(`player-sit ${id} GSitA0Alice GSitA0Bob`)
       if (started.status !== 'scheduled') throw new Error(`PlayerSit request was not scheduled: ${JSON.stringify(started)}`)
       const result = await awaitProbeResult(id)
+      if (result.status !== 'complete' || typeof result.started !== 'boolean') {
+        throw new Error(`PlayerSit result was incomplete or malformed: ${JSON.stringify(result)}`)
+      }
       requireProduct(result.started, 'GSit rejected PlayerSit for two live, same-region sessions', result)
       return result
     }
@@ -776,8 +825,9 @@ async function executePlatform(platform, jars, options) {
       const expectedX = before.location.x + 1
       const moved = await scheduleStateUntil('GSitA0Alice', state => Math.abs(state.location.x - expectedX) < 0.05,
         'server to accept the teleport confirmation', 15_000)
-      requireProduct(Math.abs(confirmation.x - expectedX) < 0.05,
-        'teleport confirmation did not contain the resulting X coordinate', { confirmation, expectedX, moved })
+      if (Math.abs(confirmation.x - expectedX) >= 0.05) {
+        throw new Error(`protocol client teleport confirmation did not contain the server-observed X coordinate: ${JSON.stringify({ confirmation, expectedX, moved })}`)
+      }
       if (hasPacketFlag(confirmation.flags, 'x')) {
         record.assertions.push('the protocol client resolved the relative X teleport and sent every required 26.3 confirmation field')
       } else {
@@ -809,15 +859,23 @@ async function executePlatform(platform, jars, options) {
       }
       if (platform === 'folia') {
         const overlap = await awaitProbeResult(overlapId)
-        if (overlap.status === 'failed') throw new ScenarioBlocked(`actual GSit start events did not complete the bounded overlap proof: ${JSON.stringify(overlap)}`)
-        requireProduct(overlap.ok, 'actual GSit sit-start handlers did not overlap on two distinct owned region threads', overlap)
+        if (overlap.status !== 'complete' || overlap.ok !== true) {
+          throw new ScenarioBlocked(`actual GSit creation-entry, operation-lifetime, and post-event overlap were not all demonstrated: ${JSON.stringify(overlap)}`)
+        }
         record.diagnostics.gsitOperationOverlap = overlap
+        record.assertions.push('real GSit creation paths entered together and their operation lifetimes and post-event callbacks overlapped on distinct owned region threads; critical writes were not directly observed')
       } else {
         skipScenario('overlapping GSit operations on separate regions', 'Paper does not have independently ticking regions')
       }
 
       const seatedStates = await Promise.all(playerNames.map(captureState))
       for (const state of seatedStates) {
+        if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
+          || !['none', 'owned'].includes(state.vehicleObservation)
+          || (state.vehicleObservation === 'owned' && typeof state.vehiclePassengerCheck !== 'boolean')
+          || treeHasUnavailableEntity(state.passengerTree)) {
+          throw new ScenarioBlocked(`sit passenger state could not be safely observed from its owner region: ${JSON.stringify(state)}`)
+        }
         requireProduct(state.vehicleObservation === 'owned' && state.vehicle !== null && state.vehiclePassengerCheck === true,
           'GSit sit did not produce an owned seat/passenger link', state)
       }
@@ -881,8 +939,19 @@ async function executePlatform(platform, jars, options) {
       await playerSitAction(`ps${randomBytes(4).toString('hex')}`)
       const helperIds = await capturePlayerSitHelperIds()
       const pair = await capturePair('GSitA0Alice', 'GSitA0Bob')
+      if ([pair.topTracked, pair.bottomTracked, pair.topHasVehicle, pair.topVehicleOwnedByCurrentRegion]
+        .some(value => typeof value !== 'boolean')
+        || ![true, false, null].includes(pair.bottomTreeContainsTop)) {
+        throw new ScenarioBlocked(`PlayerSit pair probe returned incomplete state: ${JSON.stringify(pair)}`)
+      }
+      if (pair.topHasVehicle === true && pair.topVehicleOwnedByCurrentRegion !== true) {
+        throw new ScenarioBlocked(`PlayerSit vehicle ownership could not be confirmed in the pair probe: ${JSON.stringify(pair)}`)
+      }
+      if (pair.bottomTreeContainsTop === null) {
+        throw new ScenarioBlocked(`PlayerSit passenger chain crossed an unobservable region boundary: ${JSON.stringify(pair)}`)
+      }
       requireProduct(pair.topTracked && pair.bottomTracked && pair.topHasVehicle
-        && pair.topVehicleOwnedByCurrentRegion && pair.bottomTreeContainsTop === true,
+        && pair.bottomTreeContainsTop === true,
       'PlayerSit did not create an intact, safely observed passenger chain', pair)
 
       const id = `dismount${randomBytes(4).toString('hex')}`
@@ -892,9 +961,15 @@ async function executePlatform(platform, jars, options) {
       if (dismount.status === 'unavailable') {
         throw new ScenarioBlocked(`dismount state could not be safely observed: ${JSON.stringify(dismount)}`)
       }
+      if (dismount.status !== 'complete' || typeof dismount.hadVehicle !== 'boolean' || typeof dismount.leftVehicle !== 'boolean') {
+        throw new Error(`dismount probe returned incomplete state: ${JSON.stringify(dismount)}`)
+      }
       requireProduct(dismount.hadVehicle && dismount.leftVehicle, 'real passenger could not dismount from PlayerSit', dismount)
       await assertEvent('player_sit_stop', 'GSitA0Alice')
       const state = await awaitDetachedState('GSitA0Alice', 'PlayerSit dismount cleanup')
+      if (typeof state.playerSitTracked !== 'boolean' || state.ownedByCurrentRegion !== true) {
+        throw new ScenarioBlocked(`PlayerSit dismount state could not be safely observed: ${JSON.stringify(state)}`)
+      }
       requireProduct(!state.playerSitTracked, 'PlayerSit tracking remained after dismount', state)
       await awaitPlayerSitChainCleared(aliceUuid, 'PlayerSit passenger chain cleanup after dismount')
       await verifyPlayerSitHelperRemoval(helperIds, 'dismount')
@@ -917,9 +992,10 @@ async function executePlatform(platform, jars, options) {
         && current.location.y >= 79.5 && Math.abs(current.location.z - 0.5) < 0.1
         && current.vehicleObservation === 'none' && !current.playerSitTracked,
       'server to confirm PlayerSit cleanup at the teleported location', 15_000)
-      requireProduct(teleportConfirmation.x >= 63.5 && teleportConfirmation.y >= 79.5
-        && Math.abs(teleportConfirmation.z - 0.5) < 0.1,
-      'protocol client confirmed a different PlayerSit destination than requested', { teleportConfirmation, state })
+      if (!(teleportConfirmation.x >= 63.5 && teleportConfirmation.y >= 79.5
+        && Math.abs(teleportConfirmation.z - 0.5) < 0.1)) {
+        throw new Error(`protocol client confirmation did not match the requested PlayerSit teleport: ${JSON.stringify({ teleportConfirmation, state })}`)
+      }
       record.diagnostics.playerSitTeleport = { teleportConfirmation, serverState: state }
       const teleportObservations = (await probe('events')).events?.filter(event => event.type === 'teleport') ?? []
       const ownedTeleport = teleportObservations.find(event => event.subject === 'GSitA0Alice')
@@ -983,45 +1059,97 @@ async function executePlatform(platform, jars, options) {
         await Promise.all(playerNames.map(username => clients.get(username).chat('/sit')))
         const starts = await Promise.all(playerNames.map(username => assertEvent('sit_start', username)))
         const helperIds = starts.map(event => event.related)
-        if (helperIds.some(id => typeof id !== 'string')) throw new ScenarioBlocked('seat helper UUID was unavailable before reload')
+        if (helperIds.some(id => typeof id !== 'string') || new Set(helperIds).size !== playerNames.length) {
+          throw new ScenarioBlocked('distinct seat helper UUIDs were unavailable before reload')
+        }
+        const eventsBefore = await probe('events')
+        const baselineEvents = eventsBefore.events ?? []
+        const eventBoundaryNanos = Math.max(0, ...baselineEvents.map(event => event.atNanos ?? 0))
+        const baselineReloadCount = baselineEvents.filter(event => event.type === 'gsit_reload' && event.subject === 'GSit').length
+        const baselineLoadedCount = baselineEvents.filter(event => event.type === 'gsit_loaded' && event.subject === 'GSit').length
+        const logsBefore = run('docker', ['logs', '--timestamps', containerName], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 })
+        if (!logsBefore) throw new ScenarioBlocked('pre-command Docker log boundary was empty')
+        const commandStartedAt = new Date().toISOString()
         const commandResponse = await command('gsitreload')
-        let outcome
+        const commandFinishedAt = new Date().toISOString()
         try {
-          outcome = await waitFor('GSit loaded event after reload', async () => {
-          const events = await probe('events')
-          if ((events.events ?? []).some(event => event.type === 'gsit_loaded' && event.subject === 'GSit')) {
-            return { kind: 'loaded', events: events.events }
-          }
-          return null
+          await waitFor('a new GSitLoadedEvent after reload', async () => {
+            const current = await probe('events')
+            return (current.events ?? []).some(event => event.type === 'gsit_loaded'
+              && event.subject === 'GSit' && event.atNanos > eventBoundaryNanos)
+              ? current : null
           }, 15_000)
         } catch (error) {
           if (!error.message.startsWith('timed out waiting for')) throw error
         }
-        if (!outcome) {
-          const events = await probe('events')
-          const logs = run('docker', ['logs', '--tail', '500', containerName], { timeout: 30_000 })
-          const exception = reloadOwnershipFailure(logs)
-          if (platform === 'folia' && exception) {
-          const status = parseJsonFromRcon(await command('gsit-probe status'), 'probe status after reload exception')
-          throw new ProductRegressionRepro(
-            'active-session GSit reload read a block outside the command region and failed the reload',
-              { commandResponse, helperIds, sessions: playerNames, status, reloadEvents: events.events, exception }
-          )
+        const eventsAfter = await probe('events')
+        const eventDelta = (eventsAfter.events ?? []).filter(event => event.atNanos > eventBoundaryNanos)
+        const newReloadEvents = eventDelta.filter(event => event.type === 'gsit_reload' && event.subject === 'GSit')
+        const newLoadedEvents = eventDelta.filter(event => event.type === 'gsit_loaded' && event.subject === 'GSit')
+        const logsAfter = run('docker', ['logs', '--timestamps', containerName], { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 })
+        const newLogLines = appendedLogLines(logsBefore, logsAfter)
+        const exception = reloadOwnershipFailure(newLogLines)
+        const commandError = /unexpected error occurred while trying to execute that command/i.test(commandResponse)
+        if (newLoadedEvents.length === 0) {
+          if (platform === 'folia' && newReloadEvents.length > 0 && commandError && exception) {
+            const status = parseJsonFromRcon(await command('gsit-probe status'), 'probe status after reload exception')
+            const liveSessions = parseJsonFromRcon(await command('gsit-probe sessions'), 'live sessions after reload exception')
+            if (typeof status.gsitEnabled !== 'boolean' || !Array.isArray(liveSessions.players)
+              || liveSessions.players.some(name => typeof name !== 'string')) {
+              throw new ScenarioBlocked(`live state was incomplete after reload failure: ${JSON.stringify({ status, liveSessions })}`)
+            }
+            throw new ProductRegressionRepro(
+              'active-session GSit reload failed with the correlated Folia ownership exception',
+              {
+                commandStartedAt,
+                commandFinishedAt,
+                commandResponse,
+                commandError,
+                helperIds,
+                baselineReloadCount,
+                baselineLoadedCount,
+                newReloadEvents,
+                newLoadedEvents,
+                newLogLineCount: newLogLines.split('\n').filter(Boolean).length,
+                onlineSessions: liveSessions.players,
+                gsitEnabled: status.gsitEnabled,
+                exception
+              }
+            )
           }
-          throw new ScenarioBlocked(`reload did not emit GSitLoadedEvent; no matching Folia ownership exception was observed: ${JSON.stringify({ commandResponse, reloadEvents: events.events })}`)
+          throw new ScenarioBlocked(`reload did not produce the correlated baseline regression evidence: ${JSON.stringify({
+            commandStartedAt,
+            commandFinishedAt,
+            commandResponse,
+            commandError,
+            baselineReloadCount,
+            baselineLoadedCount,
+            newReloadEvents,
+            newLoadedEvents,
+            exception
+          })}`)
         }
-        await assertEvent('gsit_reload', 'GSit')
+        if (newReloadEvents.length === 0) {
+          throw new ScenarioBlocked(`GSitLoadedEvent appeared without a matching new GSitReloadEvent: ${JSON.stringify({ newReloadEvents, newLoadedEvents })}`)
+        }
         await Promise.all(playerNames.map(username => assertEvent('sit_stop', username, undefined, 30_000)))
         for (const helperId of helperIds) await awaitHelperRemoved(helperId, `reloaded seat helper ${helperId} removal`)
         for (const username of playerNames) {
           const state = await awaitDetachedState(username, `${username} reload seat cleanup`)
+          if (typeof state.online !== 'boolean') {
+            throw new Error(`reload session state was incomplete for ${username}: ${JSON.stringify(state)}`)
+          }
           requireProduct(state.online, `GSit reload disconnected ${username}`, state)
         }
         const finalStatus = parseJsonFromRcon(await command('gsit-probe status'), 'final probe status')
         const finalSessions = parseJsonFromRcon(await command('gsit-probe sessions'), 'final sessions')
+        if (typeof finalStatus.gsitEnabled !== 'boolean' || !Array.isArray(finalSessions.players)
+          || finalSessions.players.some(name => typeof name !== 'string')) {
+          throw new Error(`reload final state was incomplete: ${JSON.stringify({ finalStatus, finalSessions })}`)
+        }
         requireProduct(finalStatus.gsitEnabled && playerNames.every(name => finalSessions.players.includes(name)),
           'GSit reload did not preserve plugin state and both player sessions', { finalStatus, finalSessions })
-        record.assertions.push('reload cleared both helper entities and retained both live sessions')
+        record.assertions.push(`reload cleared both helper entities; the live-session probe reported ${finalSessions.players.join(', ')}`)
       }, recoverFixture)
     } else {
       skipScenario('active-session GSit reload regression repro', 'separate opt-in via --include-reload-repro; the pinned Folia baseline has produced a region ownership exception during SitService.handleSafeSeatDismount')
@@ -1094,9 +1222,11 @@ async function main() {
     process.stdout.write(JSON.stringify({
       status: 'build-only-complete',
       artifactKind: jars.artifactKind,
-      gsitJar: 'build/libs/GSit-3.8.0.jar',
+      sourceRevision: jars.sourceRevision,
+      manifest: 'integration/folia/build/focused-26.3/artifact-manifest.json',
+      gsitJar: 'integration/folia/build/focused-26.3/root/libs/GSit-3.8.0-26.3-test-fixture.jar',
       gsitSha256: jars.gsitSha256,
-      probeJar: 'integration/folia/probe/build/libs/gsit-folia-probe.jar',
+      probeJar: 'integration/folia/build/focused-26.3/probe/libs/gsit-folia-probe-26.3-test-fixture.jar',
       probeSha256: jars.probeSha256
     }, null, 2) + '\n')
     return

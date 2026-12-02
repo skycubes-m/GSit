@@ -14,7 +14,7 @@ Docker uses the immutable Eclipse Temurin 25 JRE image digest recorded in `versi
 
 Requirements: Docker, Node.js 24+, npm, JDK 25, and enough free disk for the focused Gradle build, client dependencies, server downloads, and temporary worlds.
 
-The GSit artifact is a focused test fixture: the build includes `core` and `v26_3`, matching this pinned server line. It is not a release distribution and does not compile or validate the other version modules. The Gradle init script applies only to this invocation and does not edit project build files. The build-only report prints SHA-256 values for both generated JARs.
+The GSit artifact is a focused test fixture: the build includes `core` and `v26_3`, matching this pinned server line. It is not a release distribution and does not compile or validate the other version modules. Both Gradle invocations write to `integration/folia/build/focused-26.3/`; they do not overwrite the standard release or probe build outputs. The build-only report prints SHA-256 values for both generated JARs and writes an artifact manifest with the exact Git revision, source-input fingerprint, artifact kind, and JAR hashes.
 
 Build both test artifacts without accepting the EULA, downloading a server, or creating server data:
 
@@ -28,19 +28,19 @@ Run both disposable servers after explicitly accepting Minecraft's EULA for thes
 ./integration/folia/run.sh --accept-eula --platform both
 ```
 
-The active-session reload regression scenario is separate because a runtime run on the pinned Folia baseline reproduced a region ownership exception in `SitService.handleSafeSeatDismount` while the plugin unloaded seats across regions. Run that repro explicitly (it exits nonzero only when the matching exception is present and `GSitLoadedEvent` is absent):
+The active-session reload regression scenario is separate because a runtime run on the pinned Folia baseline reproduced a region ownership exception in `SitService.handleSafeSeatDismount` while the plugin unloaded seats across regions. Run that repro explicitly. The known baseline regression is classified only when a new `GSitReloadEvent`, no new `GSitLoadedEvent`, the unexpected command result, and a matching ownership exception in log lines appended since the pre-command boundary are all observed. Missing or uncorrelated evidence is blocked; harness/client failures and other blocked scenarios also exit nonzero:
 
 ```sh
 ./integration/folia/run.sh --accept-eula --reuse-artifacts --platform folia --include-reload-repro
 ```
 
-When both locally built JARs already exist, `--reuse-artifacts` skips Gradle and uses those exact JARs:
+When both locally built JARs and their manifest already exist, `--reuse-artifacts` skips Gradle only after validating the exact `HEAD`, relevant tracked/dirty/untracked build and runtime inputs, fixture kind, filenames, and both SHA-256 values. Generated build and dependency-output directories are excluded from the input fingerprint. A stale, changed, tampered, or incomplete artifact set is rejected:
 
 ```sh
 ./integration/folia/run.sh --accept-eula --reuse-artifacts --platform both
 ```
 
-This mode supports running the Docker integration on a host that has Docker and Node.js but no JDK 25. It does not download or change the test JARs; their SHA-256 values are included in each platform's report.
+This mode supports running the Docker integration on a host that has Docker and Node.js but no JDK 25. It does not download or change the test JARs; their SHA-256 values are included in each platform's report. Artifacts copied from another host are accepted only if the matching source revision and inputs are present and all manifest checks pass; the manifest is integrity evidence, not a signature or independent attestation.
 
 The runner requires the explicit `--accept-eula` flag before server setup. It writes `eula=true` only inside a fresh temporary server directory, uses a temporary world and generated RCON password, sets Bukkit's same-IP connection throttle to `-1` in the disposable `bukkit.yml` so both local clients can join, and sets peaceful difficulty with natural mob spawning disabled for deterministic fixtures. It removes server files and containers during cleanup. The empty flat world has a surface at Y=-60; scenario resets return players to that observed ground level. Each server receives a random host port published on loopback. Folia uses two region threads. Use `--platform paper` or `--platform folia` for one server.
 
@@ -49,13 +49,13 @@ The runner requires the explicit `--accept-eula` flag before server setup. It wr
 - The selected server artifact is downloaded from its pinned official URL and its SHA-256 is checked before startup. GSit and the probe plugin must enable.
 - Two real offline 26.3 protocol sessions join. The pinned protocol library sends exactly one keepalive response with the request ID; the client library's normal timeout remains enabled. The harness resolves relative teleport flags, sends the complete 26.3 `teleport_confirm` fields and `player_loaded`, and sends a grounded movement packet that the server observes.
 - On Folia, two players are moved to distant chunks. The probe checks entity ownership, then uses a one-second test-only barrier to prove their callbacks overlap on different region threads. Coordinates alone do not count as proof.
-- Two real players run GSit's `/sit` start and stop concurrently. The probe captures each helper UUID at creation, records the actual GSit event handlers' overlap, inspects passenger state only from owning regions, and independently checks that each UUID is absent from its still-loaded chunk after observing its `EntityRemoveEvent`. A remaining helper is reported with its UUID and state; an unload, missing removal event, or cross-region lookup is blocked rather than treated as removal.
+- Two real players run GSit's `/sit` start and stop concurrently. The probe captures each helper UUID at creation, checks ownership before reading passenger state, and independently confirms helper removal in the still-loaded chunk after `EntityRemoveEvent`. A one-second rendezvous at GSit's `PreEntitySitEvent` aligns entry into the actual seat-creation path; a second bounded rendezvous measures post-event callback overlap. The combined interval proves concurrent operation lifetimes on distinct owned region threads, but does not directly observe overlap of the internal collection writes. A remaining helper is reported with its UUID and state; an unload, missing removal event, or cross-region lookup is blocked rather than treated as removal.
 - Twenty real `/sit` start/stop cycles produce an event response larger than 4096 bytes, verifying the RCON client's multi-packet response framing with live GSit records.
 - Real client commands smoke Crawl and Pose start/stop events.
 - The probe uses GSit's service API with two real sessions in the same region to start PlayerSit, checks the passenger chain, then exercises dismount, teleport, quit/reconnect, and death/respawn.
-- The opt-in `--include-reload-repro` scenario reloads GSit while both sessions are seated at distant coordinates. It reports a product regression only when the reload event is missing and the matching Folia region ownership exception is present; other missing outcomes remain blocked.
+- The opt-in `--include-reload-repro` scenario reloads GSit while both sessions are seated at distant coordinates. It snapshots probe events and timestamped Docker logs before the command, then requires a new `GSitReloadEvent`, no new `GSitLoadedEvent`, an unexpected command result, and the matching ownership exception in the appended log segment to classify the known regression. The failure evidence includes the live session list at that point.
 
-The pinned Minecraft RCON client handles TCP framing and multi-packet responses; output over one megabyte is rejected. It polls readiness and scenario state with deadlines. If a scenario fails, it attempts to restore the fixture and continues; if recovery fails, later scenarios are marked blocked. Paper and Folia runs are independent. Each scenario is reported as passed, skipped, blocked, a product-regression repro with runtime evidence, or a harness/client failure. There are no blanket expected failures; diagnostic logs never determine pass/fail outside the explicit reload repro's paired runtime assertion.
+The pinned Minecraft RCON client handles TCP framing and multi-packet responses; output over one megabyte is rejected. It polls readiness and scenario state with deadlines. If a scenario fails, it attempts to restore the fixture and continues; if recovery fails, later scenarios are marked blocked. Paper and Folia runs are independent. Each scenario is reported as passed, skipped, blocked, a product-regression repro with runtime evidence, or a harness/client failure. There are no blanket expected failures; diagnostic logs never determine pass/fail outside the explicit reload repro's correlated runtime evidence.
 
 ## Diagnostics and limits
 
