@@ -818,6 +818,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             long releasedAt = System.nanoTime();
             OperationEntry entry = new OperationEntry(player, thread, threadId, enteredAt, releasedAt, barrierPassed);
             if (!entries.compareAndSet(index, null, entry)) return;
+            publishProgress();
             if (!barrierPassed) unavailable("real sit creation paths did not reach PreEntitySitEvent together within the bounded proof");
         }
 
@@ -835,9 +836,31 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
         private void unavailable(String reason) {
             if (resultWritten.compareAndSet(false, true)) {
-                results.put(id, "{\"status\":\"blocked\",\"reason\":" + quote(reason) + "}");
+                results.put(id, "{\"status\":\"blocked\",\"reason\":" + quote(reason)
+                        + ",\"firstEntry\":" + entryJson(0)
+                        + ",\"secondEntry\":" + entryJson(1)
+                        + ",\"first\":" + observationJson(0)
+                        + ",\"second\":" + observationJson(1) + "}");
             }
             sitOverlap.compareAndSet(this, null);
+        }
+
+        private String entryJson(int index) {
+            OperationEntry entry = entries.get(index);
+            return entry == null ? "null" : entry.json();
+        }
+
+        private String observationJson(int index) {
+            SitObservation observation = observations.get(index);
+            return observation == null ? "null" : observation.json();
+        }
+
+        private void publishProgress() {
+            String progress = "{\"status\":\"pending\",\"firstEntry\":" + entryJson(0)
+                    + ",\"secondEntry\":" + entryJson(1)
+                    + ",\"first\":" + observationJson(0)
+                    + ",\"second\":" + observationJson(1) + "}";
+            results.compute(id, (ignored, prior) -> resultWritten.get() ? prior : progress);
         }
 
         private void arrive(String player, boolean owned, String thread, long threadId, String helperId) {
@@ -885,6 +908,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                         + ",\"first\":" + firstObservation.json()
                         + ",\"second\":" + secondObservation.json() + "}");
                 sitOverlap.compareAndSet(this, null);
+            } else {
+                publishProgress();
             }
         }
     }

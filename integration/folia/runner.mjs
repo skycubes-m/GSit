@@ -375,9 +375,10 @@ class ProductRegressionRepro extends Error {
 }
 
 class ScenarioBlocked extends Error {
-  constructor(message) {
+  constructor(message, evidence) {
     super(message)
     this.name = 'ScenarioBlocked'
+    this.evidence = evidence
   }
 }
 
@@ -852,7 +853,17 @@ async function executePlatform(platform, jars, options) {
         if (armed.status !== 'scheduled') throw new Error(`sit overlap proof did not arm: ${JSON.stringify(armed)}`)
       }
       await Promise.all(playerNames.map(username => clients.get(username).chat('/sit')))
-      const startEvents = await Promise.all(playerNames.map(username => assertEvent('sit_start', username)))
+      let startEvents
+      try {
+        startEvents = await Promise.all(playerNames.map(username => assertEvent('sit_start', username)))
+      } catch (error) {
+        if (platform !== 'folia') throw error
+        const overlapState = await probe(`result ${overlapId}`)
+        if (overlapState.status === 'blocked') {
+          throw new ScenarioBlocked(`bounded Folia creation-entry proof was incomplete while awaiting both sit-start events: ${error.message}`, overlapState)
+        }
+        throw new Error(`${error.message}; Folia creation-entry observations: ${JSON.stringify(overlapState)}`)
+      }
       const helperIds = startEvents.map(event => event.related)
       if (helperIds.some(id => typeof id !== 'string') || new Set(helperIds).size !== playerNames.length) {
         throw new ScenarioBlocked(`probe did not safely capture distinct seat helper UUIDs: ${JSON.stringify(startEvents)}`)
