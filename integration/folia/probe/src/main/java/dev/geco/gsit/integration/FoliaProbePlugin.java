@@ -353,11 +353,12 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     private void requestSchedulerContract(String id, Player player, Player otherPlayer) {
         TaskService taskService = taskService();
         GSitMain gsit = gsitMain();
+        boolean folia = gsit.isFoliaServer();
         SchedulerContractRun contract = new SchedulerContractRun(id, 21);
         results.put(id, pendingJson(id));
 
         TaskService.ScheduleResult entitySubmission = taskService.runForEntity(player, () -> {
-            boolean expectedGlobalOwner = !gsit.isFoliaServer();
+            boolean expectedGlobalOwner = !folia;
             boolean entityOwned = taskService.owns(player);
             contract.check("entity", entityOwned
                     && entityOwned == getServer().isOwnedByCurrentRegion(player)
@@ -389,24 +390,24 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 contract.check("locationDeferred", false);
             }
 
-            int entityTicksAtSubmission = player.getTicksLived();
+            int schedulerTickAtSubmission = schedulerTickFor(player, folia);
             TaskService.ScheduleResult delayedSubmission = taskService.runForEntityDelayed(player, () -> {
                 boolean owned = taskService.owns(player);
                 contract.check("delayed", owned
                         && owned == getServer().isOwnedByCurrentRegion(player)
                         && taskService.ownsGlobal() == expectedGlobalOwner
                         && !taskService.isAsyncContext()
-                        && player.getTicksLived() - entityTicksAtSubmission >= 2);
+                        && schedulerTickFor(player, folia) - schedulerTickAtSubmission >= 2);
             }, null, 2);
             if (delayedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("delayed", false);
 
-            requestRepeatingContract(taskService, player, contract);
+            requestRepeatingContract(taskService, player, contract, folia);
             requestRetirementContract(taskService, player, contract);
             requestSelfRemovalContract(taskService, player, location, contract);
 
             TaskService.ScheduleResult peerSubmission = taskService.runForEntity(otherPlayer, () -> {
                 Location otherLocation = otherPlayer.getLocation().clone();
-                boolean expectedRegionOwnership = !gsit.isFoliaServer();
+                boolean expectedRegionOwnership = !folia;
                 contract.check("peerOwnership", otherPlayer != player && taskService.owns(otherPlayer)
                         && taskService.owns(otherLocation)
                         && taskService.owns(player) == expectedRegionOwnership
@@ -417,7 +418,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                         && taskService.owns(location) == getServer().isOwnedByCurrentRegion(location));
 
                 TaskService.ScheduleResult globalSubmission = taskService.runGlobal(() -> {
-                    boolean expectedRegionOwner = !gsit.isFoliaServer();
+                    boolean expectedRegionOwner = !folia;
                     boolean global = taskService.ownsGlobal();
                     contract.check("global", global && global == getServer().isGlobalTickThread()
                             && taskService.owns(player) == expectedRegionOwner
@@ -488,7 +489,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         }
     }
 
-    private void requestRepeatingContract(TaskService taskService, Player player, SchedulerContractRun contract) {
+    private void requestRepeatingContract(TaskService taskService, Player player, SchedulerContractRun contract, boolean folia) {
         List<UUID> beforeScheduling = taskService.getTasks();
         UUID snapshotSentinel = UUID.randomUUID();
         beforeScheduling.add(snapshotSentinel);
@@ -496,13 +497,13 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
         AtomicBoolean repeatingCadenceValid = new AtomicBoolean(true);
         AtomicInteger repeatingRuns = new AtomicInteger();
-        AtomicInteger previousEntityTicks = new AtomicInteger(player.getTicksLived());
+        AtomicInteger previousSchedulerTick = new AtomicInteger(schedulerTickFor(player, folia));
         UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
             if (!taskService.owns(player)) repeatingOwnerValid.set(false);
-            int currentEntityTicks = player.getTicksLived();
-            int previous = previousEntityTicks.getAndSet(currentEntityTicks);
+            int currentSchedulerTick = schedulerTickFor(player, folia);
+            int previous = previousSchedulerTick.getAndSet(currentSchedulerTick);
             int run = repeatingRuns.incrementAndGet();
-            if (currentEntityTicks - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
+            if (currentSchedulerTick - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
         }, null, 1, 2);
         if (taskId == null) {
             contract.check("repeating", false);
@@ -526,6 +527,10 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             if (stoppedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
         }, null, 8);
         if (cancelSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
+    }
+
+    private int schedulerTickFor(Player player, boolean folia) {
+        return folia ? player.getTicksLived() : Bukkit.getCurrentTick();
     }
 
     private void requestSelfRemovalContract(TaskService taskService, Player player, Location location, SchedulerContractRun contract) {
@@ -695,23 +700,23 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     taskService.isAsyncContext() && !Bukkit.isPrimaryThread() && !getServer().isGlobalTickThread()));
             if (async != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyAsync", false);
 
-            int entityTicksAtSubmission = player.getTicksLived();
+            int schedulerTickAtSubmission = schedulerTickFor(player, false);
             TaskService.ScheduleResult delayed = taskService.runForEntityDelayed(player, () ->
                     contract.check("legacyDelayed", Bukkit.isPrimaryThread()
                             && getServer().isOwnedByCurrentRegion(player)
-                            && player.getTicksLived() - entityTicksAtSubmission >= 2), null, 2);
+                            && schedulerTickFor(player, false) - schedulerTickAtSubmission >= 2), null, 2);
             if (delayed != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyDelayed", false);
 
             AtomicInteger repeatingRuns = new AtomicInteger();
             AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
             AtomicBoolean repeatingCadenceValid = new AtomicBoolean(true);
-            AtomicInteger previousEntityTicks = new AtomicInteger(player.getTicksLived());
+            AtomicInteger previousSchedulerTick = new AtomicInteger(schedulerTickFor(player, false));
             UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
                 if (!Bukkit.isPrimaryThread()) repeatingOwnerValid.set(false);
-                int currentEntityTicks = player.getTicksLived();
-                int previous = previousEntityTicks.getAndSet(currentEntityTicks);
+                int currentSchedulerTick = schedulerTickFor(player, false);
+                int previous = previousSchedulerTick.getAndSet(currentSchedulerTick);
                 int run = repeatingRuns.incrementAndGet();
-                if (currentEntityTicks - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
+                if (currentSchedulerTick - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
             }, null, 1, 2);
             if (taskId == null) {
                 contract.check("legacyRepeating", false);
