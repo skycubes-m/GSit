@@ -21,6 +21,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -356,12 +357,18 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         TaskService taskService = taskService();
         GSitMain gsit = gsitMain();
         boolean folia = gsit.isFoliaServer();
-        SchedulerContractRun contract = new SchedulerContractRun(id, 23);
+        SchedulerContractRun contract = new SchedulerContractRun(id, folia ? 27 : 26);
         results.put(id, pendingJson(id));
 
         TaskService.ScheduleResult entitySubmission = taskService.runForEntity(player, () -> {
             contract.check("platformDetection", folia == ServerBuildInfo.buildInfo()
                     .isBrandCompatible(Key.key("papermc", "folia")));
+            try {
+                FoliaIdentityProbe.run().forEach(contract::check);
+            } catch (RuntimeException exception) {
+                for (String check : List.of("legacyBrandlessFoliaIdentity", "legacyPaperGlobalApiNegative",
+                        "legacyBukkitNegative")) contract.check(check, false);
+            }
             contract.check("taskFeatureDetection", gsit.supportsTaskFeature()
                     && Bukkit.getServer().getGlobalRegionScheduler() != null
                     && Bukkit.getServer().getRegionScheduler() != null
@@ -412,6 +419,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             requestRepeatingContract(taskService, player, contract, folia);
             requestRetirementContract(taskService, player, contract);
             requestSelfRemovalContract(taskService, player, location, contract);
+            if (folia) requestOffOwnerRemoval(taskService, player, contract);
 
             TaskService.ScheduleResult peerSubmission = taskService.runForEntity(otherPlayer, () -> {
                 Location otherLocation = otherPlayer.getLocation().clone();
@@ -561,6 +569,42 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             if (verify != TaskService.ScheduleResult.ACCEPTED) contract.check("selfRemoval", false);
         } catch (RuntimeException exception) {
             contract.check("selfRemoval", false);
+        }
+    }
+
+    private void requestOffOwnerRemoval(TaskService taskService, Player player, SchedulerContractRun contract) {
+        try {
+            Location ownerLocation = player.getLocation().clone();
+            Entity target = player.getWorld().spawnEntity(ownerLocation, EntityType.ARMOR_STAND);
+            AtomicBoolean removalReturned = new AtomicBoolean();
+            TaskService.ScheduleResult global = taskService.runGlobal(() -> {
+                boolean offOwner = taskService.ownsGlobal() && !taskService.owns(target);
+                if (!offOwner) {
+                    contract.check("offOwnerEntityRemoval", false);
+                    return;
+                }
+
+                try {
+                    taskService.removeEntity(target);
+                    removalReturned.set(true);
+                } catch (RuntimeException exception) {
+                    contract.check("offOwnerEntityRemoval", false);
+                    return;
+                }
+
+                TaskService.ScheduleResult verify = taskService.runForEntityDelayed(target,
+                        () -> contract.check("offOwnerEntityRemoval", removalReturned.get()
+                                && taskService.owns(target) && !taskService.ownsGlobal() && !target.isValid()),
+                        () -> contract.check("offOwnerEntityRemoval", removalReturned.get()), 2);
+                if (verify == TaskService.ScheduleResult.REJECTED) {
+                    contract.check("offOwnerEntityRemoval", removalReturned.get());
+                } else if (verify != TaskService.ScheduleResult.ACCEPTED) {
+                    contract.check("offOwnerEntityRemoval", false);
+                }
+            });
+            if (global != TaskService.ScheduleResult.ACCEPTED) contract.check("offOwnerEntityRemoval", false);
+        } catch (RuntimeException exception) {
+            contract.check("offOwnerEntityRemoval", false);
         }
     }
 

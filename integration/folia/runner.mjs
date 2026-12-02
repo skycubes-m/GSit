@@ -867,7 +867,10 @@ async function executePlatform(platform, jars, options) {
         throw new ScenarioBlocked(`TaskService contract evidence was incomplete: ${JSON.stringify(contract)}`)
       }
       record.diagnostics.schedulerContract = contract
-      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks across distant players; owner tick observations confirmed deferred and delayed timing, repeating cadence, cancellation, retirement, self-removal cleanup, and deterministic registration races')
+      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks across distant players; legacy brand-less Folia detection fixtures passed with ordinary Paper and Bukkit negatives; owner tick observations confirmed deferred and delayed timing, repeating cadence, cancellation, retirement, self-removal cleanup, and deterministic registration races')
+      if (platform === 'folia') {
+        record.assertions.push('off-owner removeEntity returned on the global region, then the entity owner confirmed the scheduled removal')
+      }
     }, recoverFixture)
 
     if (platform === 'paper') {
