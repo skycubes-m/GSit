@@ -8,7 +8,14 @@ import { dirname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import readline from 'node:readline'
-import { ARTIFACT_KIND, createArtifactManifest, validateArtifactManifest, writeArtifactManifest } from './artifact-manifest.mjs'
+import {
+  ARTIFACT_KIND,
+  assertArtifactSourceSnapshotUnchanged,
+  captureArtifactSourceSnapshot,
+  createArtifactManifest,
+  validateArtifactManifest,
+  writeArtifactManifest
+} from './artifact-manifest.mjs'
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repositoryRoot = resolve(scriptDir, '../..')
@@ -112,7 +119,8 @@ async function buildArtifacts(reuseArtifacts) {
   const gsitJar = join(outputDirectory, 'root/libs/GSit-3.8.0-26.3-test-fixture.jar')
   const probeJar = join(outputDirectory, 'probe/libs/gsit-folia-probe-26.3-test-fixture.jar')
   const manifestPath = join(outputDirectory, 'artifact-manifest.json')
-  const sourceRevision = run('git', ['rev-parse', 'HEAD'])
+  const sourceSnapshot = await captureArtifactSourceSnapshot(repositoryRoot)
+  const sourceRevision = sourceSnapshot.sourceRevision
   if (reuseArtifacts) {
     process.stdout.write('Validating focused test artifacts against the current source revision and build inputs...\n')
     const verified = await validateArtifactManifest({
@@ -121,6 +129,7 @@ async function buildArtifacts(reuseArtifacts) {
       sourceRevision,
       artifacts: { gsit: gsitJar, probe: probeJar }
     })
+    await assertArtifactSourceSnapshotUnchanged(repositoryRoot, sourceSnapshot)
     return {
       gsitJar,
       probeJar,
@@ -148,11 +157,14 @@ async function buildArtifacts(reuseArtifacts) {
       '--no-configuration-cache', '--no-parallel', '--max-workers=2', '--console=plain'
     ], { stdio: 'inherit', timeout: 600_000 })
   }
+  await assertArtifactSourceSnapshotUnchanged(repositoryRoot, sourceSnapshot)
   const manifest = await createArtifactManifest({
     repositoryRoot,
     sourceRevision,
+    sourceSnapshot,
     artifacts: { gsit: gsitJar, probe: probeJar }
   })
+  await assertArtifactSourceSnapshotUnchanged(repositoryRoot, sourceSnapshot)
   await writeArtifactManifest(manifestPath, manifest)
   process.stdout.write(`Wrote focused artifact manifest for ${sourceRevision} (${manifest.sourceFileCount} relevant inputs).\n`)
   return {

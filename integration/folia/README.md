@@ -36,6 +36,8 @@ The active-session reload regression scenario is separate because a runtime run 
 
 When both locally built JARs and their manifest already exist, `--reuse-artifacts` skips Gradle only after validating the exact `HEAD`, relevant tracked/dirty/untracked build and runtime inputs, fixture kind, filenames, and both SHA-256 values. Generated build and dependency-output directories are excluded from the input fingerprint. A stale, changed, tampered, or incomplete artifact set is rejected:
 
+The fingerprint covers the root `src/main/` source set, the complete root `resources/` tree, the focused modules, the probe's complete `src/` tree, and the relevant Gradle and harness inputs. The build snapshots `HEAD` and the input fingerprint before either Gradle invocation and checks them again after both builds, during manifest creation, and before writing the manifest. If the revision or inputs change, it rejects the build without publishing a manifest.
+
 ```sh
 ./integration/folia/run.sh --accept-eula --reuse-artifacts --platform both
 ```

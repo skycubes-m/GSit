@@ -48,9 +48,11 @@ function relevantInput(path) {
   if (ROOT_INPUTS.has(normalized)) return true
   return normalized.startsWith('gradle/')
     || normalized.startsWith('buildSrc/')
+    || normalized.startsWith('src/main/')
+    || normalized.startsWith('resources/')
     || normalized.startsWith('core/')
     || normalized.startsWith('mcv/v26_3/')
-    || normalized.startsWith('integration/folia/probe/src/main/java/')
+    || normalized.startsWith('integration/folia/probe/src/')
     || INTEGRATION_INPUTS.has(normalized)
 }
 
@@ -98,13 +100,41 @@ export async function fingerprintRelevantInputs(repositoryRoot) {
   return { sha256: fingerprint.digest('hex'), fileCount: files.length }
 }
 
+export async function captureArtifactSourceSnapshot(repositoryRoot) {
+  const sourceRevision = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+    cwd: repositoryRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).trim()
+  if (!/^[a-f0-9]{40,64}$/.test(sourceRevision)) throw new Error('artifact build requires an exact Git HEAD')
+  const fingerprint = await fingerprintRelevantInputs(repositoryRoot)
+  return {
+    sourceRevision,
+    sourceFingerprint: fingerprint.sha256,
+    sourceFileCount: fingerprint.fileCount
+  }
+}
+
+export async function assertArtifactSourceSnapshotUnchanged(repositoryRoot, expected) {
+  const actual = await captureArtifactSourceSnapshot(repositoryRoot)
+  if (!expected || actual.sourceRevision !== expected.sourceRevision
+    || actual.sourceFingerprint !== expected.sourceFingerprint
+    || actual.sourceFileCount !== expected.sourceFileCount) {
+    throw new Error('focused artifact build rejected: Git HEAD or relevant inputs changed during compilation')
+  }
+  return actual
+}
+
 async function fileSha256(filePath) {
   const data = await readFile(filePath)
   return createHash('sha256').update(data).digest('hex')
 }
 
-export async function createArtifactManifest({ repositoryRoot, sourceRevision, artifacts }) {
+export async function createArtifactManifest({ repositoryRoot, sourceRevision, sourceSnapshot, artifacts }) {
   if (!/^[a-f0-9]{40,64}$/.test(sourceRevision ?? '')) throw new Error('source revision must be an exact Git object ID')
+  if (!sourceSnapshot || sourceSnapshot.sourceRevision !== sourceRevision) {
+    throw new Error('artifact manifest requires the exact pre-build source snapshot')
+  }
   const artifactEntries = {}
   for (const name of ARTIFACT_NAMES) {
     const filePath = artifacts[name]
@@ -114,13 +144,13 @@ export async function createArtifactManifest({ repositoryRoot, sourceRevision, a
       sha256: await fileSha256(filePath)
     }
   }
-  const inputFingerprint = await fingerprintRelevantInputs(repositoryRoot)
+  const inputSnapshot = await assertArtifactSourceSnapshotUnchanged(repositoryRoot, sourceSnapshot)
   return {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     artifactKind: ARTIFACT_KIND,
     sourceRevision,
-    sourceFingerprint: inputFingerprint.sha256,
-    sourceFileCount: inputFingerprint.fileCount,
+    sourceFingerprint: inputSnapshot.sourceFingerprint,
+    sourceFileCount: inputSnapshot.sourceFileCount,
     artifacts: artifactEntries
   }
 }
