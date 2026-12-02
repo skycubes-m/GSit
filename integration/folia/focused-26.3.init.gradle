@@ -1,0 +1,12 @@
+// The integration fixture loads only the modules needed by the pinned 26.3 test server.
+gradle.afterProject { project, state ->
+    if (project.path == ':') {
+        def api = project.configurations.getByName('api')
+        def includedModules = [':core', ':v26_3'] as Set
+        def excluded = api.dependencies.findAll { dependency ->
+            dependency instanceof org.gradle.api.artifacts.ProjectDependency
+                && !includedModules.contains(dependency.path)
+        }
+        excluded.each { dependency -> api.dependencies.remove(dependency) }
+    }
+}
