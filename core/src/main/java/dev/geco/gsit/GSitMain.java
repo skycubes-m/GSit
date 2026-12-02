@@ -299,37 +299,7 @@ public class GSitMain extends JavaPlugin {
     }
 
     private boolean detectFoliaServer() {
-        return detectFoliaServer(GSitMain.class.getClassLoader());
-    }
-
-    private static boolean detectFoliaServer(ClassLoader classLoader) {
-        Class<?> buildInfoClass;
-        try {
-            buildInfoClass = Class.forName("io.papermc.paper.ServerBuildInfo", false, classLoader);
-        } catch(ClassNotFoundException exception) {
-            return hasLegacyFoliaMarker(classLoader);
-        }
-
-        try {
-            Class<?> keyClass = Class.forName("net.kyori.adventure.key.Key", false, classLoader);
-            Object buildInfo = buildInfoClass.getMethod("buildInfo").invoke(null);
-            Object foliaBrand = keyClass.getMethod("key", String.class, String.class)
-                    .invoke(null, "papermc", "folia");
-            return (boolean) buildInfoClass.getMethod("isBrandCompatible", keyClass).invoke(buildInfo, foliaBrand);
-        } catch(ClassNotFoundException | NoSuchMethodException exception) {
-            return false;
-        } catch(ReflectiveOperationException exception) {
-            throw new IllegalStateException("Unable to detect the Folia server brand", exception);
-        }
-    }
-
-    private static boolean hasLegacyFoliaMarker(ClassLoader classLoader) {
-        try {
-            Class.forName("io.papermc.paper.threadedregions.RegionizedServerInitEvent", false, classLoader);
-            return true;
-        } catch(ClassNotFoundException exception) {
-            return false;
-        }
+        return FoliaServerDetector.detect(GSitMain.class.getClassLoader());
     }
 
     private void loadPluginDependencies() {

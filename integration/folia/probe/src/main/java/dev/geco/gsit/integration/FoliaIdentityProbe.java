@@ -45,7 +45,9 @@ final class FoliaIdentityProbe {
 
     private static Method detectorMethod() {
         try {
-            Method method = GSitMain.class.getDeclaredMethod("detectFoliaServer", ClassLoader.class);
+            Class<?> detectorClass = Class.forName("dev.geco.gsit.FoliaServerDetector", false,
+                    GSitMain.class.getClassLoader());
+            Method method = detectorClass.getDeclaredMethod("detect", ClassLoader.class);
             method.setAccessible(true);
             return method;
         } catch (ReflectiveOperationException exception) {
