@@ -291,9 +291,9 @@ public class GSitMain extends JavaPlugin {
         } catch(ClassNotFoundException e) { isPaperServer = false; }
 
         try {
-            Class.forName("io.papermc.paper.threadedregions.RegionizedServerInitEvent");
+            Bukkit.getServer().getClass().getMethod("isOnGlobalTickThread");
             isFoliaServer = true;
-        } catch(ClassNotFoundException e) { isFoliaServer = false; }
+        } catch(NoSuchMethodException e) { isFoliaServer = false; }
 
         if(Bukkit.getPluginManager().getPlugin("WorldGuard") != null) {
             worldGuardLink = new WorldGuardLink();
