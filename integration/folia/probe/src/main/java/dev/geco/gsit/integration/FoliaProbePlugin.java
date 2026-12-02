@@ -14,7 +14,8 @@ import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerStopPoseEvent;
 import dev.geco.gsit.service.PlayerSitService;
 import dev.geco.gsit.service.TaskService;
-import java.lang.reflect.Field;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -651,12 +652,12 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         GSitMain gsit = gsitMain();
         if (gsit.isFoliaServer()) throw new IllegalStateException("legacy scheduler contract is Paper-only");
         TaskService taskService = taskService();
-        Field featureField;
+        VarHandle featureField;
         boolean featureWasSupported;
         try {
-            featureField = GSitMain.class.getDeclaredField("supportsTaskFeature");
-            featureField.setAccessible(true);
-            featureWasSupported = featureField.getBoolean(gsit);
+            featureField = MethodHandles.privateLookupIn(GSitMain.class, MethodHandles.lookup())
+                    .findVarHandle(GSitMain.class, "supportsTaskFeature", boolean.class);
+            featureWasSupported = (boolean) featureField.get(gsit);
         } catch (ReflectiveOperationException exception) {
             throw new IllegalStateException("TaskService fallback selector could not be inspected", exception);
         }
@@ -666,8 +667,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         Location location = player.getLocation().clone();
         try {
             try {
-                featureField.setBoolean(gsit, false);
-            } catch (IllegalAccessException exception) {
+                featureField.set(gsit, false);
+            } catch (RuntimeException exception) {
                 throw new IllegalStateException("TaskService fallback selector could not be changed", exception);
             }
             boolean mainThread = Bukkit.isPrimaryThread();
@@ -778,8 +779,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             }
         } finally {
             try {
-                featureField.setBoolean(gsit, featureWasSupported);
-            } catch (IllegalAccessException exception) {
+                featureField.set(gsit, featureWasSupported);
+            } catch (RuntimeException exception) {
                 throw new IllegalStateException("TaskService feature detection could not be restored", exception);
             }
         }
