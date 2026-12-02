@@ -290,14 +290,31 @@ public class GSitMain extends JavaPlugin {
             isPaperServer = true;
         } catch(ClassNotFoundException e) { isPaperServer = false; }
 
-        try {
-            Bukkit.getServer().getClass().getMethod("isOnGlobalTickThread");
-            isFoliaServer = true;
-        } catch(NoSuchMethodException e) { isFoliaServer = false; }
+        isFoliaServer = detectFoliaServer();
 
         if(Bukkit.getPluginManager().getPlugin("WorldGuard") != null) {
             worldGuardLink = new WorldGuardLink();
             worldGuardLink.registerFlags();
+        }
+    }
+
+    private boolean detectFoliaServer() {
+        try {
+            Class<?> buildInfoClass = Class.forName("io.papermc.paper.ServerBuildInfo");
+            Class<?> keyClass = Class.forName("net.kyori.adventure.key.Key");
+            Object buildInfo = buildInfoClass.getMethod("buildInfo").invoke(null);
+            Object foliaBrand = keyClass.getMethod("key", String.class, String.class)
+                    .invoke(null, "papermc", "folia");
+            return (boolean) buildInfoClass.getMethod("isBrandCompatible", keyClass).invoke(buildInfo, foliaBrand);
+        } catch(ClassNotFoundException | NoSuchMethodException exception) {
+            try {
+                Bukkit.getServer().getClass().getMethod("isOnGlobalTickThread");
+                return true;
+            } catch(NoSuchMethodException ignored) {
+                return false;
+            }
+        } catch(ReflectiveOperationException exception) {
+            throw new IllegalStateException("Unable to detect the Folia server brand", exception);
         }
     }
 

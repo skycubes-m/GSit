@@ -36,8 +36,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import io.papermc.paper.ServerBuildInfo;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import net.kyori.adventure.key.Key;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -354,10 +356,16 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         TaskService taskService = taskService();
         GSitMain gsit = gsitMain();
         boolean folia = gsit.isFoliaServer();
-        SchedulerContractRun contract = new SchedulerContractRun(id, 21);
+        SchedulerContractRun contract = new SchedulerContractRun(id, 23);
         results.put(id, pendingJson(id));
 
         TaskService.ScheduleResult entitySubmission = taskService.runForEntity(player, () -> {
+            contract.check("platformDetection", folia == ServerBuildInfo.buildInfo()
+                    .isBrandCompatible(Key.key("papermc", "folia")));
+            contract.check("taskFeatureDetection", gsit.supportsTaskFeature()
+                    && Bukkit.getServer().getGlobalRegionScheduler() != null
+                    && Bukkit.getServer().getRegionScheduler() != null
+                    && Bukkit.getServer().getAsyncScheduler() != null);
             boolean expectedGlobalOwner = !folia;
             boolean entityOwned = taskService.owns(player);
             contract.check("entity", entityOwned
