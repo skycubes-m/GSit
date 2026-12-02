@@ -860,14 +860,14 @@ async function executePlatform(platform, jars, options) {
     await runScenario('TaskService ownership, retirement, delay, and cancellation contracts', async () => {
       await prepareScenario(false)
       const id = `scheduler${randomBytes(4).toString('hex')}`
-      const accepted = await probe(`scheduler-contract ${id} GSitA0Alice`)
+      const accepted = await probe(`scheduler-contract ${id} GSitA0Alice GSitA0Bob`)
       if (accepted.status !== 'scheduled') throw new Error(`TaskService contract did not schedule: ${JSON.stringify(accepted)}`)
       const contract = await awaitProbeResult(id)
       if (contract.status !== 'complete' || contract.ok !== true) {
         throw new ScenarioBlocked(`TaskService contract evidence was incomplete: ${JSON.stringify(contract)}`)
       }
       record.diagnostics.schedulerContract = contract
-      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks; delayed execution, retirement, registry cleanup, null/double cancellation, and repeating cancellation passed')
+      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks across distant players; entity tick observations confirmed deferred and delayed timing, repeating cadence, cancellation, retirement, self-removal cleanup, and deterministic registration races')
     }, recoverFixture)
 
     if (platform === 'paper') {
@@ -881,7 +881,7 @@ async function executePlatform(platform, jars, options) {
           throw new ScenarioBlocked(`legacy TaskService fallback evidence was incomplete: ${JSON.stringify(contract)}`)
         }
         record.diagnostics.legacySchedulerContract = contract
-        record.assertions.push('the real TaskService Bukkit fallback scheduled deferred entity, location, global, async, delayed, and repeating work with main-thread ownership, registry cleanup, and cancellation')
+        record.assertions.push('the real TaskService Bukkit fallback scheduled deferred entity, location, global, async, delayed, and repeating work with main-thread ownership, entity-tick delay and interval checks, registry cleanup, self-removal, and cancellation')
       }, recoverFixture)
     } else {
       skipScenario('TaskService legacy Bukkit scheduler fallback', 'the legacy Bukkit scheduler path is exercised on Paper; Folia requires its native region schedulers')

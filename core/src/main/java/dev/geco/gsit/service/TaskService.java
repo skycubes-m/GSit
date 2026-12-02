@@ -7,6 +7,7 @@ import org.bukkit.entity.Entity;
 import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -19,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -45,11 +47,12 @@ public class TaskService {
         this.gSitMain = gSitMain;
     }
 
-    /** Returns a detached, weakly consistent snapshot of the registered repeating tasks. */
+    /** Returns a detached, weakly consistent snapshot and reconciles terminal platform tasks. */
     public List<UUID> getTasks() {
         List<UUID> snapshot = new ArrayList<>();
         tasks.forEach((taskId, task) -> {
-            if(task.isActive()) snapshot.add(taskId);
+            if(task.reconcileTerminal()) tasks.remove(taskId, task);
+            else if(task.isActive()) snapshot.add(taskId);
         });
         return snapshot;
     }
@@ -154,15 +157,17 @@ public class TaskService {
     }
 
     /**
-     * Repeats on the entity owner and removes the registry entry on retirement. The retirement
-     * callback runs in restricted region code and must not touch Bukkit world, chunk, or entity state.
+     * Repeats on the entity owner. The retirement callback is cleanup-only and must not touch
+     * Bukkit world, chunk, or entity state because native entity schedulers invoke it in restricted
+     * region code. The native callback runs only when the scheduler invokes it; removal by a
+     * repeating callback is cancellation instead. Legacy Bukkit reports invalidity before a later run.
      */
     public @Nullable UUID runAtFixedRateForEntity(@NotNull Entity entity, @NotNull Runnable runnable, @Nullable Runnable retired, long delayTicks, long ticks) {
         if(!gSitMain.supportsTaskFeature()) return scheduleLegacyEntityRepeating(entity, runnable, retired, delayTicks, ticks);
 
         return registerRepeating(runnable, retired, (task, onRetired) ->
                 ModernScheduler.runAtFixedRateForEntity(gSitMain, entity, task, onRetired,
-                        positiveTicks(delayTicks), positiveTicks(ticks)));
+                        positiveTicks(delayTicks), positiveTicks(ticks)), entity::isValid);
     }
 
     private @Nullable UUID runAtFixedRateAtLocation(@NotNull Location location, @NotNull Runnable runnable, long delayTicks, long ticks) {
@@ -323,8 +328,9 @@ public class TaskService {
             BukkitRunnable repeating = new BukkitRunnable() {
                 @Override public void run() { task.run(); }
             };
-            return (sync ? repeating.runTaskTimer(gSitMain, delayTicks, ticks)
-                    : repeating.runTaskTimerAsynchronously(gSitMain, delayTicks, ticks))::cancel;
+            BukkitTask scheduled = sync ? repeating.runTaskTimer(gSitMain, delayTicks, ticks)
+                    : repeating.runTaskTimerAsynchronously(gSitMain, delayTicks, ticks);
+            return legacyHandle(scheduled);
         });
     }
 
@@ -339,11 +345,16 @@ public class TaskService {
                     }
                 }
             };
-            return repeating.runTaskTimer(gSitMain, delayTicks, ticks)::cancel;
-        });
+            return legacyHandle(repeating.runTaskTimer(gSitMain, delayTicks, ticks));
+        }, entity::isValid);
     }
 
     private @Nullable UUID registerRepeating(Runnable runnable, @Nullable Runnable retired, RepeatingScheduler scheduler) {
+        return registerRepeating(runnable, retired, scheduler, null);
+    }
+
+    private @Nullable UUID registerRepeating(Runnable runnable, @Nullable Runnable retired, RepeatingScheduler scheduler,
+                                             @Nullable BooleanSupplier continueAfterRun) {
         if(!gSitMain.isEnabled()) return null;
 
         TrackedTask tracked = new TrackedTask();
@@ -360,6 +371,10 @@ public class TaskService {
             if(!tracked.canRun()) return;
             try {
                 runnable.run();
+                if(continueAfterRun != null && !continueAfterRun.getAsBoolean()) {
+                    tasks.remove(registeredTaskId, tracked);
+                    tracked.cancel();
+                }
             } catch (RuntimeException | Error exception) {
                 tasks.remove(registeredTaskId, tracked);
                 tracked.cancel();
@@ -368,13 +383,13 @@ public class TaskService {
         };
 
         try {
-            Runnable cancellation = scheduler.schedule(repeating, onRetired);
-            if(cancellation == null) {
+            RepeatingHandle handle = scheduler.schedule(repeating, onRetired);
+            if(handle == null) {
                 tasks.remove(registeredTaskId, tracked);
                 tracked.cancel();
                 return null;
             }
-            return tracked.install(cancellation) ? taskId : null;
+            return tracked.install(handle) ? taskId : null;
         } catch (IllegalPluginAccessException exception) {
             tasks.remove(registeredTaskId, tracked);
             tracked.cancel();
@@ -413,9 +428,21 @@ public class TaskService {
         return ticks <= 0 ? 1 : ticks;
     }
 
+    private static RepeatingHandle legacyHandle(BukkitTask scheduled) {
+        return new RepeatingHandle() {
+            @Override public void cancel() { scheduled.cancel(); }
+            @Override public boolean isTerminal() { return scheduled.isCancelled(); }
+        };
+    }
+
     @FunctionalInterface
     private interface RepeatingScheduler {
-        @Nullable Runnable schedule(Runnable task, Runnable retired);
+        @Nullable RepeatingHandle schedule(Runnable task, Runnable retired);
+    }
+
+    private interface RepeatingHandle {
+        void cancel();
+        boolean isTerminal();
     }
 
     /** Kept separate so old Bukkit runtimes never resolve threaded-region scheduler types. */
@@ -491,24 +518,36 @@ public class TaskService {
             Bukkit.getAsyncScheduler().runDelayed(plugin, ignored -> task.run(), delay, unit);
         }
 
-        private static @Nullable Runnable runAtFixedRateForEntity(Plugin plugin, Entity entity, Runnable task, @Nullable Runnable retired, long delayTicks, long ticks) {
+        private static @Nullable RepeatingHandle runAtFixedRateForEntity(Plugin plugin, Entity entity, Runnable task, @Nullable Runnable retired, long delayTicks, long ticks) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled = entity.getScheduler().runAtFixedRate(plugin, ignored -> task.run(), retired, delayTicks, ticks);
-            return scheduled == null ? null : scheduled::cancel;
+            return scheduled == null ? null : modernHandle(scheduled);
         }
 
-        private static Runnable runAtLocationFixedRate(Plugin plugin, Location location, Runnable task, long delayTicks, long ticks) {
+        private static RepeatingHandle runAtLocationFixedRate(Plugin plugin, Location location, Runnable task, long delayTicks, long ticks) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled = Bukkit.getRegionScheduler().runAtFixedRate(plugin, location, ignored -> task.run(), delayTicks, ticks);
-            return scheduled::cancel;
+            return modernHandle(scheduled);
         }
 
-        private static Runnable runGlobalFixedRate(Plugin plugin, Runnable task, long delayTicks, long ticks) {
+        private static RepeatingHandle runGlobalFixedRate(Plugin plugin, Runnable task, long delayTicks, long ticks) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled = Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, ignored -> task.run(), delayTicks, ticks);
-            return scheduled::cancel;
+            return modernHandle(scheduled);
         }
 
-        private static Runnable runAsyncFixedRate(Plugin plugin, Runnable task, long delay, long period, TimeUnit unit) {
+        private static RepeatingHandle runAsyncFixedRate(Plugin plugin, Runnable task, long delay, long period, TimeUnit unit) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled = Bukkit.getAsyncScheduler().runAtFixedRate(plugin, ignored -> task.run(), delay, period, unit);
-            return scheduled::cancel;
+            return modernHandle(scheduled);
+        }
+
+        private static RepeatingHandle modernHandle(io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled) {
+            return new RepeatingHandle() {
+                @Override public void cancel() { scheduled.cancel(); }
+                @Override public boolean isTerminal() {
+                    return switch(scheduled.getExecutionState()) {
+                        case FINISHED, CANCELLED, CANCELLED_RUNNING -> true;
+                        case IDLE, RUNNING -> false;
+                    };
+                }
+            };
         }
     }
 
@@ -517,10 +556,28 @@ public class TaskService {
         private enum State { PENDING, ACTIVE, CANCELLED, FINISHED }
 
         private State state = State.PENDING;
-        private Runnable cancellation;
+        private RepeatingHandle handle;
+        private boolean retiredCallbackDelivered;
 
         private synchronized boolean isActive() {
             return state == State.ACTIVE;
+        }
+
+        private boolean reconcileTerminal() {
+            RepeatingHandle installed;
+            synchronized (this) {
+                if(state != State.ACTIVE) return state == State.FINISHED || state == State.CANCELLED;
+                installed = handle;
+            }
+            if(installed == null || !installed.isTerminal()) return false;
+            synchronized (this) {
+                if(state == State.ACTIVE && handle == installed) {
+                    state = State.FINISHED;
+                    handle = null;
+                    return true;
+                }
+                return state == State.FINISHED || state == State.CANCELLED;
+            }
         }
 
         private boolean canRun() {
@@ -529,33 +586,34 @@ public class TaskService {
             }
         }
 
-        private boolean install(Runnable cancellation) {
+        private boolean install(RepeatingHandle handle) {
             synchronized (this) {
                 if(state == State.PENDING) {
-                    this.cancellation = cancellation;
+                    this.handle = handle;
                     state = State.ACTIVE;
                     return true;
                 }
             }
-            cancellation.run();
+            handle.cancel();
             return false;
         }
 
         private void cancel() {
-            Runnable toCancel;
+            RepeatingHandle toCancel;
             synchronized (this) {
                 if(state == State.CANCELLED || state == State.FINISHED) return;
                 state = State.CANCELLED;
-                toCancel = cancellation;
-                cancellation = null;
+                toCancel = handle;
+                handle = null;
             }
-            if(toCancel != null) toCancel.run();
+            if(toCancel != null) toCancel.cancel();
         }
 
         private synchronized boolean retire() {
-            if(state == State.CANCELLED || state == State.FINISHED) return false;
+            if(state == State.CANCELLED || retiredCallbackDelivered) return false;
             state = State.FINISHED;
-            cancellation = null;
+            handle = null;
+            retiredCallbackDelivered = true;
             return true;
         }
     }
