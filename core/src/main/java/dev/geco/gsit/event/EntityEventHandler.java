@@ -77,7 +77,7 @@ public class EntityEventHandler {
 
         gSitMain.getPlayerSitService().getPreventDismountStackPlayers().add(player);
 
-        gSitMain.getTaskService().runDelayed(() -> {
+        gSitMain.getTaskService().runGlobalDelayed(() -> {
             gSitMain.getPlayerSitService().getPreventDismountStackPlayers().remove(player);
         }, 2);
 

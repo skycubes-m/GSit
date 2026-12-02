@@ -857,6 +857,36 @@ async function executePlatform(platform, jars, options) {
       record.diagnostics.clientMovement = { before: before.location, teleportConfirmation: confirmation, afterMove: movedByClient.location }
     }, recoverFixture)
 
+    await runScenario('TaskService ownership, retirement, delay, and cancellation contracts', async () => {
+      await prepareScenario(false)
+      const id = `scheduler${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`scheduler-contract ${id} GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`TaskService contract did not schedule: ${JSON.stringify(accepted)}`)
+      const contract = await awaitProbeResult(id)
+      if (contract.status !== 'complete' || contract.ok !== true) {
+        throw new ScenarioBlocked(`TaskService contract evidence was incomplete: ${JSON.stringify(contract)}`)
+      }
+      record.diagnostics.schedulerContract = contract
+      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks; delayed execution, retirement, registry cleanup, null/double cancellation, and repeating cancellation passed')
+    }, recoverFixture)
+
+    if (platform === 'paper') {
+      await runScenario('TaskService legacy Bukkit scheduler fallback', async () => {
+        await prepareScenario(false)
+        const id = `legacyScheduler${randomBytes(4).toString('hex')}`
+        const accepted = await probe(`legacy-scheduler-contract ${id} GSitA0Alice`)
+        if (accepted.status !== 'scheduled') throw new Error(`legacy TaskService contract did not schedule: ${JSON.stringify(accepted)}`)
+        const contract = await awaitProbeResult(id)
+        if (contract.status !== 'complete' || contract.ok !== true) {
+          throw new ScenarioBlocked(`legacy TaskService fallback evidence was incomplete: ${JSON.stringify(contract)}`)
+        }
+        record.diagnostics.legacySchedulerContract = contract
+        record.assertions.push('the real TaskService Bukkit fallback scheduled deferred entity, location, global, async, delayed, and repeating work with main-thread ownership, registry cleanup, and cancellation')
+      }, recoverFixture)
+    } else {
+      skipScenario('TaskService legacy Bukkit scheduler fallback', 'the legacy Bukkit scheduler path is exercised on Paper; Folia requires its native region schedulers')
+    }
+
     await runScenario('Sit start/stop, actual operation overlap, and seat helper cleanup', async () => {
       await prepareScenario(false)
       const overlapId = `sitoverlap${randomBytes(4).toString('hex')}`
@@ -1176,6 +1206,25 @@ async function executePlatform(platform, jars, options) {
       }, recoverFixture)
     } else {
       skipScenario('active-session GSit reload regression repro', 'separate opt-in via --include-reload-repro; the pinned Folia baseline has produced a region ownership exception during SitService.handleSafeSeatDismount')
+    }
+
+    if (options.includeReloadRepro) {
+      skipScenario('disabled TaskService submissions', 'the optional reload regression changes GSit enable state before the final disabled-submission check')
+    } else {
+      await runScenario('disabled TaskService submissions', async () => {
+        const id = `disabled${randomBytes(4).toString('hex')}`
+        const accepted = await probe(`disable-gsit ${id}`)
+        if (accepted.status !== 'scheduled') throw new Error(`disabled-state probe did not start: ${JSON.stringify(accepted)}`)
+        const result = await awaitProbeResult(id)
+        if (result.status !== 'complete' || result.ok !== true
+          || result.global !== 'DISABLED' || result.entity !== 'DISABLED'
+          || result.location !== 'DISABLED' || result.delayed !== 'DISABLED' || result.async !== 'DISABLED'
+          || result.callbacks !== 0) {
+          throw new ScenarioBlocked(`disabled TaskService submissions were not rejected without callbacks: ${JSON.stringify(result)}`)
+        }
+        record.diagnostics.disabledScheduling = result
+        record.assertions.push('disabled TaskService entity, location, global, delayed, and async submissions returned DISABLED without running callbacks')
+      }, recoverFixture)
     }
 
     skipScenario('two-player elytra carry versus solo/independent gliders', 'the pinned headless client acknowledges teleports and sends controlled movement, but does not simulate client-side elytra physics or chunk streaming; a comparison would not isolate GSit behavior reliably')

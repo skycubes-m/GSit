@@ -59,7 +59,7 @@ public class UpdateService {
     }
 
     private void getGitHubVersion(Consumer<String> versionConsumer) {
-        gSitMain.getTaskService().run(() -> {
+        gSitMain.getTaskService().runAsync(() -> {
             try(InputStream inputStream = new URL(GITHUB_REMOTE_URL).openStream(); BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream))) {
                 StringBuilder response = new StringBuilder();
                 String line;
@@ -71,11 +71,11 @@ public class UpdateService {
                 if(e.getMessage().contains("50")) return;
                 gSitMain.getLogger().log(Level.WARNING, "Could not get github remote version!", e);
             }
-        }, false);
+        });
     }
 
     private void getModrinthVersion(Consumer<String> versionConsumer) {
-        gSitMain.getTaskService().run(() -> {
+        gSitMain.getTaskService().runAsync(() -> {
             try {
                 URLConnection connection = new URL(MODRINTH_REMOTE_URL).openConnection();
                 connection.setRequestProperty("User-Agent", GSitMain.NAME + "/" + gSitMain.getDescription().getVersion());
@@ -93,29 +93,29 @@ public class UpdateService {
                 if(e.getMessage().contains("50")) return;
                 gSitMain.getLogger().log(Level.WARNING, "Could not get modrinth remote version!", e);
             }
-        }, false);
+        });
     }
 
     private void getSpigotVersion(Consumer<String> versionConsumer) {
-        gSitMain.getTaskService().run(() -> {
+        gSitMain.getTaskService().runAsync(() -> {
             try(InputStream inputStream = new URL(SPIGOT_REMOTE_URL).openStream(); Scanner scanner = new Scanner(inputStream)) {
                 if(scanner.hasNext() && versionConsumer != null) versionConsumer.accept(scanner.next());
             } catch(Throwable e) {
                 if(e.getMessage().contains("50")) return;
                 gSitMain.getLogger().log(Level.WARNING, "Could not get spigot remote version!", e);
             }
-        }, false);
+        });
     }
 
     private void getPaperVersion(Consumer<String> versionConsumer) {
-        gSitMain.getTaskService().run(() -> {
+        gSitMain.getTaskService().runAsync(() -> {
             try(InputStream inputStream = new URL(PAPER_REMOTE_URL).openStream(); Scanner scanner = new Scanner(inputStream)) {
                 if(scanner.hasNext() && versionConsumer != null) versionConsumer.accept(scanner.next());
             } catch(Throwable e) {
                 if(e.getMessage().contains("50")) return;
                 gSitMain.getLogger().log(Level.WARNING, "Could not get paper remote version!", e);
             }
-        }, false);
+        });
     }
 
     private String extractJsonValue(String json, String key) {

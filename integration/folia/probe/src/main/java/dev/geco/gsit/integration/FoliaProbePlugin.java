@@ -13,6 +13,8 @@ import dev.geco.gsit.api.event.PlayerStopCrawlEvent;
 import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerStopPoseEvent;
 import dev.geco.gsit.service.PlayerSitService;
+import dev.geco.gsit.service.TaskService;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -35,12 +37,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -284,6 +288,21 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     requestState(args[1], requirePlayer(args[2]));
                     sender.sendMessage(acceptedJson(args[1]));
                 }
+                case "scheduler-contract" -> {
+                    requireArgs(args, 3);
+                    requestSchedulerContract(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "legacy-scheduler-contract" -> {
+                    requireArgs(args, 3);
+                    requestLegacySchedulerContract(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "disable-gsit" -> {
+                    requireArgs(args, 2);
+                    requestDisabledScheduling(args[1]);
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
                 case "pair-state" -> {
                     requireArgs(args, 4);
                     requestPairState(args[1], requirePlayer(args[2]), requirePlayer(args[3]));
@@ -328,6 +347,304 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
     private void requestState(String id, Player player) {
         runOnEntity(player, id, () -> stateJson(player), "state");
+    }
+
+    private void requestSchedulerContract(String id, Player player) {
+        TaskService taskService = taskService();
+        GSitMain gsit = gsitMain();
+        SchedulerContractRun contract = new SchedulerContractRun(id);
+        results.put(id, pendingJson(id));
+
+        TaskService.ScheduleResult entitySubmission = taskService.runForEntity(player, () -> {
+            boolean expectedGlobalOwner = !gsit.isFoliaServer();
+            boolean entityOwned = taskService.owns(player);
+            contract.check("entity", entityOwned
+                    && entityOwned == getServer().isOwnedByCurrentRegion(player)
+                    && taskService.ownsGlobal() == expectedGlobalOwner
+                    && !taskService.isAsyncContext());
+
+            Location location = player.getLocation().clone();
+            TaskService.ScheduleResult locationSubmission = taskService.runAtLocation(location, () -> {
+                boolean owned = taskService.owns(location);
+                contract.check("location", owned
+                        && owned == getServer().isOwnedByCurrentRegion(location)
+                        && taskService.ownsGlobal() == expectedGlobalOwner
+                        && !taskService.isAsyncContext());
+            });
+            if (locationSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("location", false);
+
+            TaskService.ScheduleResult globalSubmission = taskService.runGlobal(() -> {
+                boolean global = taskService.ownsGlobal();
+                contract.check("global", global && global == getServer().isGlobalTickThread() && !taskService.isAsyncContext());
+            });
+            if (globalSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("global", false);
+
+            TaskService.ScheduleResult asyncSubmission = taskService.runAsync(() -> {
+                contract.check("async", taskService.isAsyncContext()
+                        && !taskService.ownsGlobal()
+                        && !getServer().isGlobalTickThread()
+                        && !getServer().isOwnedByCurrentRegion(player));
+            });
+            if (asyncSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("async", false);
+
+            TaskService.ScheduleResult delayedSubmission = taskService.runForEntityDelayed(player, () -> {
+                boolean owned = taskService.owns(player);
+                contract.check("delayed", owned
+                        && owned == getServer().isOwnedByCurrentRegion(player)
+                        && taskService.ownsGlobal() == expectedGlobalOwner
+                        && !taskService.isAsyncContext());
+            }, null, 2);
+            if (delayedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("delayed", false);
+
+            requestRepeatingContract(taskService, player, contract);
+            requestRetirementContract(taskService, player, contract);
+        }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"player retired before TaskService callback\"}"));
+
+        if (entitySubmission != TaskService.ScheduleResult.ACCEPTED) {
+            results.put(id, "{\"status\":\"failed\",\"reason\":\"TaskService rejected entity callback\",\"submission\":"
+                    + quote(entitySubmission.name()) + "}");
+        }
+    }
+
+    private void requestRepeatingContract(TaskService taskService, Player player, SchedulerContractRun contract) {
+        List<UUID> beforeScheduling = taskService.getTasks();
+        UUID snapshotSentinel = UUID.randomUUID();
+        beforeScheduling.add(snapshotSentinel);
+        boolean snapshotDetached = !taskService.getTasks().contains(snapshotSentinel);
+        AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
+        AtomicInteger repeatingRuns = new AtomicInteger();
+        UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
+            if (!taskService.owns(player)) repeatingOwnerValid.set(false);
+            repeatingRuns.incrementAndGet();
+        }, null, 1, 1);
+        if (taskId == null) {
+            contract.check("repeating", false);
+            return;
+        }
+
+        snapshotDetached &= !beforeScheduling.contains(taskId);
+        boolean taskSnapshotDetached = snapshotDetached;
+        boolean registered = taskService.getTasks().contains(taskId);
+        TaskService.ScheduleResult cancelSubmission = taskService.runForEntityDelayed(player, () -> {
+            int countAtCancel = repeatingRuns.get();
+            taskService.cancel(taskId);
+            taskService.cancel(taskId);
+            taskService.cancel(null);
+            boolean removed = !taskService.getTasks().contains(taskId);
+            TaskService.ScheduleResult stoppedSubmission = taskService.runForEntityDelayed(player, () -> {
+                contract.check("repeating", taskSnapshotDetached && registered && removed
+                        && countAtCancel > 0 && repeatingRuns.get() == countAtCancel && repeatingOwnerValid.get());
+            }, null, 2);
+            if (stoppedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
+        }, null, 8);
+        if (cancelSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
+    }
+
+    private void requestRetirementContract(TaskService taskService, Player player, SchedulerContractRun contract) {
+        try {
+            Location location = player.getLocation().clone();
+            Entity retiredEntity = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            contract.retiredEntity.set(retiredEntity);
+
+            TaskService.ScheduleResult oneShotSubmission = taskService.runForEntity(retiredEntity,
+                    contract.oneShotRuns::incrementAndGet,
+                    contract.oneShotRetirements::incrementAndGet);
+            UUID repeatingTaskId = taskService.runAtFixedRateForEntity(retiredEntity,
+                    contract.retiredRepeatingRuns::incrementAndGet,
+                    contract.repeatingRetirements::incrementAndGet,
+                    1,
+                    1);
+            contract.retirementSchedulesAccepted = oneShotSubmission == TaskService.ScheduleResult.ACCEPTED
+                    && repeatingTaskId != null;
+            contract.retiredRepeatingTaskId.set(repeatingTaskId);
+            retiredEntity.remove();
+
+            TaskService.ScheduleResult verifySubmission = taskService.runForEntityDelayed(player, () -> {
+                Entity staleEntity = contract.retiredEntity.get();
+                AtomicInteger rejectedRun = new AtomicInteger();
+                AtomicInteger rejectedRetired = new AtomicInteger();
+                TaskService.ScheduleResult rejectedSubmission = taskService.runForEntity(staleEntity,
+                        rejectedRun::incrementAndGet,
+                        rejectedRetired::incrementAndGet);
+                UUID retiredTaskId = contract.retiredRepeatingTaskId.get();
+                boolean retiredRegistryEntryRemoved = retiredTaskId != null && !taskService.getTasks().contains(retiredTaskId);
+                contract.check("retirement", contract.retirementSchedulesAccepted
+                        && rejectedSubmission == TaskService.ScheduleResult.REJECTED
+                        && rejectedRun.get() == 0
+                        && rejectedRetired.get() == 0
+                        && contract.oneShotRuns.get() == 0
+                        && contract.oneShotRetirements.get() == 1
+                        && contract.oneShotRuns.get() + contract.oneShotRetirements.get() == 1
+                        && contract.retiredRepeatingRuns.get() == 0
+                        && contract.repeatingRetirements.get() == 1
+                        && retiredRegistryEntryRemoved);
+            }, null, 10);
+            if (verifySubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("retirement", false);
+        } catch (RuntimeException exception) {
+            contract.check("retirement", false);
+        }
+    }
+
+    private void requestDisabledScheduling(String id) {
+        GSitMain gsit = gsitMain();
+        TaskService taskService = taskService();
+        Player player = sessions.values().stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("no tracked player is available for disabled scheduling proof"));
+        AtomicInteger callbacks = new AtomicInteger();
+        results.put(id, pendingJson(id));
+        TaskService.ScheduleResult preparation = taskService.runForEntity(player, () -> {
+            Location location = player.getLocation().clone();
+            Bukkit.getGlobalRegionScheduler().run(this, ignored -> {
+                getServer().getPluginManager().disablePlugin(gsit);
+
+                TaskService.ScheduleResult global = taskService.runGlobal(callbacks::incrementAndGet);
+                TaskService.ScheduleResult entity = taskService.runForEntity(player, callbacks::incrementAndGet, callbacks::incrementAndGet);
+                TaskService.ScheduleResult atLocation = taskService.runAtLocation(location, callbacks::incrementAndGet);
+                TaskService.ScheduleResult delayed = taskService.runForEntityDelayed(player, callbacks::incrementAndGet, callbacks::incrementAndGet, 1);
+                TaskService.ScheduleResult async = taskService.runAsync(callbacks::incrementAndGet);
+                boolean ok = global == TaskService.ScheduleResult.DISABLED
+                        && entity == TaskService.ScheduleResult.DISABLED
+                        && atLocation == TaskService.ScheduleResult.DISABLED
+                        && delayed == TaskService.ScheduleResult.DISABLED
+                        && async == TaskService.ScheduleResult.DISABLED
+                        && callbacks.get() == 0;
+                results.put(id, "{\"status\":\"complete\",\"ok\":" + ok
+                        + ",\"global\":" + quote(global.name())
+                        + ",\"entity\":" + quote(entity.name())
+                        + ",\"location\":" + quote(atLocation.name())
+                        + ",\"delayed\":" + quote(delayed.name())
+                        + ",\"async\":" + quote(async.name())
+                        + ",\"callbacks\":" + callbacks.get() + "}");
+            });
+        }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"player retired before disabled-scheduling preparation\"}"));
+        if (preparation != TaskService.ScheduleResult.ACCEPTED) {
+            results.put(id, "{\"status\":\"failed\",\"reason\":\"disabled-scheduling preparation was not accepted\",\"submission\":"
+                    + quote(preparation.name()) + "}");
+        }
+    }
+
+    private void requestLegacySchedulerContract(String id, Player player) {
+        GSitMain gsit = gsitMain();
+        if (gsit.isFoliaServer()) throw new IllegalStateException("legacy scheduler contract is Paper-only");
+        TaskService taskService = taskService();
+        Field featureField;
+        boolean featureWasSupported;
+        try {
+            featureField = GSitMain.class.getDeclaredField("supportsTaskFeature");
+            featureField.setAccessible(true);
+            featureWasSupported = featureField.getBoolean(gsit);
+        } catch (ReflectiveOperationException exception) {
+            throw new IllegalStateException("TaskService fallback selector could not be inspected", exception);
+        }
+
+        SchedulerContractRun contract = new SchedulerContractRun(id, 8);
+        results.put(id, pendingJson(id));
+        Location location = player.getLocation().clone();
+        try {
+            try {
+                featureField.setBoolean(gsit, false);
+            } catch (IllegalAccessException exception) {
+                throw new IllegalStateException("TaskService fallback selector could not be changed", exception);
+            }
+            boolean mainThread = Bukkit.isPrimaryThread();
+            contract.check("legacyOwnership", !gsit.supportsTaskFeature()
+                    && taskService.owns(player) == mainThread
+                    && taskService.owns(location) == mainThread
+                    && taskService.ownsGlobal() == mainThread);
+
+            TaskService.ScheduleResult entity = taskService.runForEntity(player,
+                    () -> contract.check("legacyEntity", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(player)), null);
+            if (entity != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyEntity", false);
+
+            TaskService.ScheduleResult atLocation = taskService.runAtLocation(location,
+                    () -> contract.check("legacyLocation", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(location)));
+            if (atLocation != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyLocation", false);
+
+            TaskService.ScheduleResult global = taskService.runGlobal(() -> contract.check("legacyGlobal",
+                    Bukkit.isPrimaryThread() && getServer().isGlobalTickThread()));
+            if (global != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyGlobal", false);
+
+            TaskService.ScheduleResult async = taskService.runAsync(() -> contract.check("legacyAsync",
+                    taskService.isAsyncContext() && !Bukkit.isPrimaryThread() && !getServer().isGlobalTickThread()));
+            if (async != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyAsync", false);
+
+            TaskService.ScheduleResult delayed = taskService.runForEntityDelayed(player, () ->
+                    contract.check("legacyDelayed", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(player)), null, 2);
+            if (delayed != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyDelayed", false);
+
+            AtomicInteger repeatingRuns = new AtomicInteger();
+            AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
+            UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
+                if (!Bukkit.isPrimaryThread()) repeatingOwnerValid.set(false);
+                repeatingRuns.incrementAndGet();
+            }, null, 1, 1);
+            if (taskId == null) {
+                contract.check("legacyRepeating", false);
+            } else {
+                TaskService.ScheduleResult cancel = taskService.runForEntityDelayed(player, () -> {
+                    int runsAtCancel = repeatingRuns.get();
+                    taskService.cancel(taskId);
+                    taskService.cancel(taskId);
+                    taskService.cancel(null);
+                    boolean removed = !taskService.getTasks().contains(taskId);
+                    TaskService.ScheduleResult verify = taskService.runForEntityDelayed(player, () ->
+                            contract.check("legacyRepeating", runsAtCancel > 0
+                                    && repeatingRuns.get() == runsAtCancel
+                                    && repeatingOwnerValid.get() && removed), null, 2);
+                    if (verify != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyRepeating", false);
+                }, null, 8);
+                if (cancel != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyRepeating", false);
+            }
+
+            Entity retiredEntity = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            contract.retiredEntity.set(retiredEntity);
+            TaskService.ScheduleResult oneShot = taskService.runForEntity(retiredEntity,
+                    contract.oneShotRuns::incrementAndGet,
+                    contract.oneShotRetirements::incrementAndGet);
+            UUID retiredTaskId = taskService.runAtFixedRateForEntity(retiredEntity,
+                    contract.retiredRepeatingRuns::incrementAndGet,
+                    contract.repeatingRetirements::incrementAndGet,
+                    1,
+                    1);
+            contract.retirementSchedulesAccepted = oneShot == TaskService.ScheduleResult.ACCEPTED
+                    && retiredTaskId != null;
+            contract.retiredRepeatingTaskId.set(retiredTaskId);
+            retiredEntity.remove();
+            TaskService.ScheduleResult retirementVerification = taskService.runForEntityDelayed(player, () -> {
+                boolean retiredEntryRemoved = retiredTaskId != null && !taskService.getTasks().contains(retiredTaskId);
+                contract.check("legacyRetirement", contract.retirementSchedulesAccepted
+                        && contract.oneShotRuns.get() == 0
+                        && contract.oneShotRetirements.get() == 1
+                        && contract.oneShotRuns.get() + contract.oneShotRetirements.get() == 1
+                        && contract.retiredRepeatingRuns.get() == 0
+                        && contract.repeatingRetirements.get() == 1
+                        && retiredEntryRemoved);
+            }, null, 10);
+            if (retirementVerification != TaskService.ScheduleResult.ACCEPTED) {
+                contract.check("legacyRetirement", false);
+            }
+        } finally {
+            try {
+                featureField.setBoolean(gsit, featureWasSupported);
+            } catch (IllegalAccessException exception) {
+                throw new IllegalStateException("TaskService feature detection could not be restored", exception);
+            }
+        }
+    }
+
+    private TaskService taskService() {
+        TaskService taskService = gsitMain().getTaskService();
+        if (taskService == null) throw new IllegalStateException("GSit TaskService is unavailable");
+        return taskService;
+    }
+
+    private GSitMain gsitMain() {
+        Plugin plugin = getServer().getPluginManager().getPlugin("GSit");
+        if (!(plugin instanceof GSitMain gsit)) throw new IllegalStateException("GSit plugin instance is unavailable");
+        return gsit;
     }
 
     private void requestPairState(String id, Player top, Player bottom) {
@@ -562,8 +879,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private void runOnEntity(Player player, String id, ResultSupplier supplier, String action) {
-        EntityScheduler scheduler = player.getScheduler();
-        ScheduledTask scheduled = scheduler.run(this, ignored -> {
+        TaskService.ScheduleResult scheduled = taskService().runForEntity(player, () -> {
             try {
                 if (!getServer().isOwnedByCurrentRegion(player)) {
                     results.put(id, "{\"status\":\"failed\",\"reason\":\"entity scheduler did not own player\"}");
@@ -574,7 +890,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 results.put(id, failureJson(action, throwable));
             }
         }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired\"}"));
-        if (scheduled == null) {
+        if (scheduled != TaskService.ScheduleResult.ACCEPTED) {
             results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired before scheduling\"}");
         }
     }
@@ -780,6 +1096,46 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private record EventRecord(String type, String subject, String related, String reason, long atNanos, String thread, long threadId) { }
+
+    private final class SchedulerContractRun {
+        private final String id;
+        private final int expectedChecks;
+        private final ConcurrentMap<String, Boolean> checks = new ConcurrentHashMap<>();
+        private final AtomicInteger completedChecks = new AtomicInteger();
+        private final AtomicReference<Entity> retiredEntity = new AtomicReference<>();
+        private final AtomicReference<UUID> retiredRepeatingTaskId = new AtomicReference<>();
+        private final AtomicInteger oneShotRuns = new AtomicInteger();
+        private final AtomicInteger oneShotRetirements = new AtomicInteger();
+        private final AtomicInteger retiredRepeatingRuns = new AtomicInteger();
+        private final AtomicInteger repeatingRetirements = new AtomicInteger();
+        private volatile boolean retirementSchedulesAccepted;
+
+        private SchedulerContractRun(String id) {
+            this(id, 7);
+        }
+
+        private SchedulerContractRun(String id, int expectedChecks) {
+            this.id = id;
+            this.expectedChecks = expectedChecks;
+        }
+
+        private void check(String name, boolean passed) {
+            if (checks.putIfAbsent(name, passed) != null) return;
+            if (completedChecks.incrementAndGet() != expectedChecks) return;
+
+            List<String> names = new ArrayList<>(checks.keySet());
+            names.sort(String::compareTo);
+            boolean ok = checks.values().stream().allMatch(Boolean.TRUE::equals);
+            StringBuilder result = new StringBuilder("{\"status\":\"complete\",\"ok\":")
+                    .append(ok).append(",\"checks\":{");
+            for (int index = 0; index < names.size(); index++) {
+                if (index > 0) result.append(',');
+                String check = names.get(index);
+                result.append(quote(check)).append(':').append(checks.get(check));
+            }
+            results.put(id, result.append("}}").toString());
+        }
+    }
 
     private record HelperLocation(World world, int chunkX, int chunkZ, boolean stopObserved) { }
 
