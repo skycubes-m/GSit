@@ -986,6 +986,87 @@ async function executePlatform(platform, jars, options) {
         && sitCountAfterStop.sitCount === sitCountAfterCreate.sitCount,
       'seat removal changed the cumulative sit count', sitCountAfterStop)
       record.assertions.push('two real players completed concurrent seat creation and cleanup; both indexes and detached API snapshots agreed, duplicate creation preserved its existing seat, cumulative sit counts remained correct, and helper removal was independently confirmed')
+
+      await prepareScenario(true)
+      const sitCountBeforeReplacement = await probe('sit-count')
+      if (sitCountBeforeReplacement.status !== 'complete' || !Number.isInteger(sitCountBeforeReplacement.sitCount)) {
+        throw new Error(`GSit sit count was unavailable before stop-event re-seat: ${JSON.stringify(sitCountBeforeReplacement)}`)
+      }
+      const alice = clients.get('GSitA0Alice')
+      await alice.chat('/sit')
+      const originalStart = await assertEvent('sit_start', 'GSitA0Alice')
+      const originalIndexStart = await assertEvent('seat_index_start', 'GSitA0Alice')
+      requireProduct(originalIndexStart.reason === null, 'original seat indexes disagreed before stop-event re-seat', originalIndexStart)
+
+      const replacementId = `seatReplacement${randomBytes(4).toString('hex')}`
+      const replacementAccepted = await probe(`seat-replacement ${replacementId} GSitA0Alice`)
+      if (replacementAccepted.status !== 'scheduled') {
+        throw new Error(`seat replacement proof was not scheduled on Alice's owner: ${JSON.stringify(replacementAccepted)}`)
+      }
+      const armedReplacement = await awaitProbeResult(replacementId)
+      if (armedReplacement.status !== 'armed' || armedReplacement.oldHelperId !== originalStart.related) {
+        throw new Error(`seat replacement proof did not capture Alice's current seat: ${JSON.stringify(armedReplacement)}`)
+      }
+
+      await alice.chat('/sit')
+      const oldStopEvent = await assertEvent('sit_stop', 'GSitA0Alice')
+      const oldStopIndexEvent = await assertEvent('seat_index_stop', 'GSitA0Alice')
+      const replacementResult = await awaitProbeResult(replacementId)
+      const replacementStart = await awaitEventCount('sit_start', 'GSitA0Alice', 2)
+      const replacementIndexStart = await awaitEventCount('seat_index_start', 'GSitA0Alice', 2)
+      requireProduct(replacementResult.status === 'complete' && replacementResult.ok === true
+        && replacementResult.preOwner === true && replacementResult.preObserved === true
+        && replacementResult.preCreateReturnedNull === true
+        && replacementResult.preOldEntityIndex === true && replacementResult.preOldBlockIndex === true
+        && replacementResult.preVehiclePreserved === true
+        && replacementResult.postOwner === true && replacementResult.postObserved === true
+        && replacementResult.oldIndexesRemovedBeforeReplacement === true
+        && replacementResult.replacementCreated === true
+        && replacementResult.replacementEntityIndex === true && replacementResult.replacementBlockIndex === true
+        && replacementResult.replacementVehicleLinked === true && replacementResult.replacementStillIndexed === true
+        && replacementResult.replacementTrackingPreserved === true
+        && replacementResult.oldHelperId === originalStart.related
+        && replacementResult.replacementHelperId === replacementStart.related
+        // Folia may move the player's owner region between scheduler workers before removal.
+        && replacementResult.preThreadId === oldStopEvent.threadId
+        && replacementResult.postThreadId === oldStopEvent.threadId
+        && oldStopEvent.related === originalStart.related
+        && oldStopIndexEvent.reason === null && replacementIndexStart.reason === null,
+      'same-owner pre-stop duplicate rejection or post-stop replacement lifecycle was inconsistent',
+      { replacementResult, originalStart, replacementStart, oldStopEvent, oldStopIndexEvent, replacementIndexStart })
+
+      const replacementState = await captureState('GSitA0Alice')
+      if (replacementState.ownedByCurrentRegion !== true || replacementState.vehicleObservation === 'unavailable-cross-region'
+        || treeHasUnavailableEntity(replacementState.passengerTree)) {
+        throw new ScenarioBlocked(`replacement seat state could not be safely observed after the old stop operation returned: ${JSON.stringify(replacementState)}`)
+      }
+      requireProduct(replacementState.seatTracked === true && replacementState.seatIndexConsistent === true
+        && replacementState.seatHelper === replacementResult.replacementHelperId
+        && replacementState.seatVehicleLinked === true
+        && replacementState.vehicle === replacementResult.replacementHelperId
+        && replacementState.vehiclePassengerCheck === true,
+      'old stop cleanup did not leave the event-created replacement indexed and mounted after returning', replacementState)
+      const replacementCount = await probe('sit-count')
+      requireProduct(replacementCount.status === 'complete'
+        && replacementCount.sitCount === sitCountBeforeReplacement.sitCount + 2,
+      'old seat removal or replacement creation changed the cumulative seat count unexpectedly',
+      { before: sitCountBeforeReplacement, after: replacementCount })
+
+      await alice.chat('/sit')
+      const replacementStopEvent = await awaitEventCount('sit_stop', 'GSitA0Alice', 2)
+      const replacementStopIndex = await awaitEventCount('seat_index_stop', 'GSitA0Alice', 2)
+      requireProduct(replacementStopEvent.related === replacementResult.replacementHelperId
+        && replacementStopEvent.reason === 'GET_UP' && replacementStopIndex.reason === null,
+      'replacement seat did not complete its own indexed stop lifecycle',
+      { replacementStopEvent, replacementStopIndex })
+      const replacementRemoval = await awaitHelperRemoved(replacementResult.replacementHelperId,
+        `replacement seat helper ${replacementResult.replacementHelperId} to be removed from its loaded chunk`)
+      record.diagnostics.seatHelperRemoval ??= []
+      record.diagnostics.seatHelperRemoval.push(replacementRemoval)
+      const finalReplacementState = await awaitDetachedState('GSitA0Alice', 'replacement seat passenger cleanup')
+      requireProduct(finalReplacementState.seatTracked === false && finalReplacementState.seatIndexConsistent === true,
+        'replacement cleanup left a seat index behind', finalReplacementState)
+      record.assertions.push('a real same-owner pre-stop listener could not duplicate the reserved seat; the public stop listener re-seated Alice after the old indexes and helper cleanup submission, and an owner-scheduled observation after the original removal returned confirmed the replacement indexes and passenger link survived old cleanup')
     }, recoverFixture)
 
     await runScenario('multi-packet RCON response framing with real GSit events', async () => {

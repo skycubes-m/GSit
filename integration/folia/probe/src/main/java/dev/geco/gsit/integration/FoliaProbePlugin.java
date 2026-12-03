@@ -7,6 +7,7 @@ import dev.geco.gsit.api.event.EntityStopSitEvent;
 import dev.geco.gsit.api.event.GSitLoadedEvent;
 import dev.geco.gsit.api.event.GSitReloadEvent;
 import dev.geco.gsit.api.event.PreEntitySitEvent;
+import dev.geco.gsit.api.event.PreEntityStopSitEvent;
 import dev.geco.gsit.api.event.PlayerCrawlEvent;
 import dev.geco.gsit.api.event.PlayerPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerPoseEvent;
@@ -78,6 +79,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     private final ConcurrentLinkedQueue<EventRecord> events = new ConcurrentLinkedQueue<>();
     private final ConcurrentMap<String, String> results = new ConcurrentHashMap<>();
     private final AtomicReference<SitOverlap> sitOverlap = new AtomicReference<>();
+    private final ConcurrentMap<UUID, SeatReplacementAttempt> seatReplacementAttempts = new ConcurrentHashMap<>();
 
     @Override
     public void onEnable() {
@@ -168,6 +170,56 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         overlap.arriveBefore(player.getName(), Thread.currentThread().getName(), Thread.currentThread().getId());
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPreEntityStopSit(PreEntityStopSitEvent event) {
+        if (!(event.getEntity() instanceof Player player)) return;
+        SeatReplacementAttempt attempt = seatReplacementAttempts.get(player.getUniqueId());
+        if (attempt == null || attempt.oldSeat != event.getSeat()) return;
+        if (!getServer().isOwnedByCurrentRegion(player)) return;
+
+        Seat indexedSeat = GSitAPI.getSeatByEntity(player);
+        boolean oldBlockIndex = GSitAPI.getSeatsByBlock(attempt.oldSeat.getBlock()).contains(attempt.oldSeat);
+        Entity vehicleBefore = player.getVehicle();
+        Seat duplicate = GSitAPI.createSeat(attempt.oldSeat.getBlock(), player);
+        Entity vehicleAfter = player.getVehicle();
+        attempt.preOwner = true;
+        attempt.preThreadId = Thread.currentThread().getId();
+        attempt.preCreateReturnedNull = duplicate == null;
+        attempt.preOldEntityIndex = indexedSeat == attempt.oldSeat;
+        attempt.preOldBlockIndex = oldBlockIndex;
+        attempt.preVehiclePreserved = vehicleBefore == vehicleAfter;
+        attempt.preObserved = true;
+    }
+
+    @EventHandler(priority = EventPriority.NORMAL)
+    public void onReplacementStopSit(EntityStopSitEvent event) {
+        if (!(event.getEntity() instanceof Player player)) return;
+        SeatReplacementAttempt attempt = seatReplacementAttempts.get(player.getUniqueId());
+        if (attempt == null || attempt.oldSeat != event.getSeat() || attempt.postObserved) return;
+        attempt.postObserved = true;
+        attempt.postOwner = getServer().isOwnedByCurrentRegion(player);
+        attempt.postThreadId = Thread.currentThread().getId();
+        attempt.oldIndexesRemovedBeforeReplacement = GSitAPI.getSeatByEntity(player) != attempt.oldSeat
+                && GSitAPI.getAllSeats().get(player.getUniqueId()) != attempt.oldSeat
+                && !GSitAPI.getSeatsByBlock(attempt.oldSeat.getBlock()).contains(attempt.oldSeat);
+
+        Seat replacement = GSitAPI.createSeat(attempt.oldSeat.getBlock(), player);
+        attempt.replacement = replacement;
+        attempt.replacementCreated = replacement != null;
+        if (replacement != null) {
+            Entity replacementHelper = replacement.getSeatEntity();
+            boolean replacementHelperOwned = getServer().isOwnedByCurrentRegion(replacementHelper);
+            if (replacementHelperOwned) attempt.replacementHelperId = replacementHelper.getUniqueId();
+            attempt.replacementEntityIndex = GSitAPI.getSeatByEntity(player) == replacement
+                    && GSitAPI.getAllSeats().get(player.getUniqueId()) == replacement;
+            attempt.replacementBlockIndex = GSitAPI.getSeatsByBlock(replacement.getBlock()).contains(replacement);
+            Entity vehicle = player.getVehicle();
+            boolean vehicleOwned = vehicle != null && getServer().isOwnedByCurrentRegion(vehicle);
+            attempt.replacementVehicleLinked = replacementHelperOwned && vehicleOwned && vehicle == replacementHelper
+                    && vehicle.getPassengers().contains(player);
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onSit(EntitySitEvent event) {
         if (event.getEntity() instanceof Player player) {
@@ -217,13 +269,55 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             }
             Seat seat = event.getSeat();
             UUID playerId = player.getUniqueId();
-            boolean indexesCleared = GSitAPI.getSeatByEntity(player) == null
-                    && !GSitAPI.getAllSeats().containsKey(playerId)
+            boolean indexesCleared = GSitAPI.getSeatByEntity(player) != seat
+                    && GSitAPI.getAllSeats().get(playerId) != seat
                     && !GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
             record("seat_index_stop", player.getName(), null, indexesCleared ? null : "seat remained in an index after removal");
-            UUID helperId = playerSeatHelpers.remove(player.getUniqueId());
-            if (helperId != null) markHelperStopped(helperId);
+            SeatReplacementAttempt attempt = seatReplacementAttempts.get(playerId);
+            UUID helperId = attempt != null && attempt.oldSeat == seat
+                    ? attempt.oldHelperId
+                    : playerSeatHelpers.get(playerId);
+            if (helperId != null) {
+                playerSeatHelpers.remove(playerId, helperId);
+                markHelperStopped(helperId);
+            }
             record("sit_stop", player.getName(), helperId == null ? null : helperId.toString(), event.getReason().name());
+            if (attempt != null && attempt.oldSeat == seat) {
+                boolean replacementStillIndexed = attempt.replacement != null
+                        && GSitAPI.getSeatByEntity(player) == attempt.replacement
+                        && GSitAPI.getAllSeats().get(playerId) == attempt.replacement
+                        && GSitAPI.getSeatsByBlock(attempt.replacement.getBlock()).contains(attempt.replacement);
+                UUID trackedHelperId = playerSeatHelpers.get(playerId);
+                boolean replacementTrackingPreserved = attempt.replacementHelperId != null
+                        && attempt.replacementHelperId.equals(trackedHelperId);
+                boolean ok = attempt.preOwner && attempt.preObserved && attempt.preCreateReturnedNull
+                        && attempt.preOldEntityIndex && attempt.preOldBlockIndex && attempt.preVehiclePreserved
+                        && attempt.postOwner && attempt.postObserved && attempt.oldIndexesRemovedBeforeReplacement
+                        && attempt.replacementCreated && attempt.replacementEntityIndex
+                        && attempt.replacementBlockIndex && attempt.replacementVehicleLinked
+                        && indexesCleared && replacementStillIndexed && replacementTrackingPreserved;
+                results.put(attempt.id, "{\"status\":\"complete\",\"ok\":" + ok
+                        + ",\"preOwner\":" + attempt.preOwner
+                        + ",\"preObserved\":" + attempt.preObserved
+                        + ",\"preCreateReturnedNull\":" + attempt.preCreateReturnedNull
+                        + ",\"preOldEntityIndex\":" + attempt.preOldEntityIndex
+                        + ",\"preOldBlockIndex\":" + attempt.preOldBlockIndex
+                        + ",\"preVehiclePreserved\":" + attempt.preVehiclePreserved
+                        + ",\"postOwner\":" + attempt.postOwner
+                        + ",\"postObserved\":" + attempt.postObserved
+                        + ",\"oldIndexesRemovedBeforeReplacement\":" + attempt.oldIndexesRemovedBeforeReplacement
+                        + ",\"replacementCreated\":" + attempt.replacementCreated
+                        + ",\"replacementEntityIndex\":" + attempt.replacementEntityIndex
+                        + ",\"replacementBlockIndex\":" + attempt.replacementBlockIndex
+                        + ",\"replacementVehicleLinked\":" + attempt.replacementVehicleLinked
+                        + ",\"replacementStillIndexed\":" + replacementStillIndexed
+                        + ",\"replacementTrackingPreserved\":" + replacementTrackingPreserved
+                        + ",\"oldHelperId\":" + quote(attempt.oldHelperId.toString())
+                        + ",\"replacementHelperId\":" + nullableQuote(attempt.replacementHelperId == null ? null : attempt.replacementHelperId.toString())
+                        + ",\"preThreadId\":" + attempt.preThreadId
+                        + ",\"postThreadId\":" + attempt.postThreadId + "}");
+                seatReplacementAttempts.remove(playerId, attempt);
+            }
         }
     }
 
@@ -306,6 +400,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     events.clear();
                     results.clear();
                     sitOverlap.set(null);
+                    seatReplacementAttempts.clear();
                     sender.sendMessage("{\"status\":\"reset\"}");
                 }
                 case "sessions" -> sender.sendMessage(sessionsJson());
@@ -319,6 +414,11 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 case "attempt-duplicate-seat" -> {
                     requireArgs(args, 3);
                     requestDuplicateSeat(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "seat-replacement" -> {
+                    requireArgs(args, 3);
+                    requestSeatReplacement(args[1], requirePlayer(args[2]));
                     sender.sendMessage(acceptedJson(args[1]));
                 }
                 case "scheduler-contract" -> {
@@ -404,6 +504,23 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     + ",\"vehiclePreserved\":" + vehiclePreserved
                     + ",\"sitCountPreserved\":" + sitCountPreserved + "}";
         }, "duplicate-seat");
+    }
+
+    private void requestSeatReplacement(String id, Player player) {
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            Seat oldSeat = GSitAPI.getSeatByEntity(player);
+            if (oldSeat == null) return "{\"status\":\"failed\",\"reason\":\"player has no indexed seat\"}";
+            Entity oldHelper = oldSeat.getSeatEntity();
+            if (!getServer().isOwnedByCurrentRegion(oldHelper)) {
+                return "{\"status\":\"failed\",\"reason\":\"old seat helper is not owned by player region\"}";
+            }
+            SeatReplacementAttempt attempt = new SeatReplacementAttempt(id, oldSeat, oldHelper.getUniqueId());
+            if (seatReplacementAttempts.putIfAbsent(player.getUniqueId(), attempt) != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player already has an armed seat replacement\"}";
+            }
+            return "{\"status\":\"armed\",\"oldHelperId\":" + quote(attempt.oldHelperId.toString()) + "}";
+        }, "seat-replacement");
     }
 
     private void requestSchedulerContract(String id, Player player, Player otherPlayer) {
@@ -1206,6 +1323,16 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         Location location = player.getLocation();
         Entity vehicle = player.getVehicle();
         boolean vehicleOwned = vehicle != null && getServer().isOwnedByCurrentRegion(vehicle);
+        Seat seat = GSitAPI.getSeatByEntity(player);
+        Map<UUID, Seat> allSeats = GSitAPI.getAllSeats();
+        boolean seatIndexConsistent = seat == null
+                ? !allSeats.containsKey(player.getUniqueId())
+                : allSeats.get(player.getUniqueId()) == seat
+                        && GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+        Entity seatHelper = seat == null ? null : seat.getSeatEntity();
+        boolean seatHelperOwned = seatHelper != null && getServer().isOwnedByCurrentRegion(seatHelper);
+        boolean seatVehicleLinked = seatHelperOwned && vehicleOwned && vehicle == seatHelper
+                && vehicle.getPassengers().contains(player);
         boolean tracked = GSitMain.getInstance().getPlayerSitService().isPlayerInPlayerSitStack(player);
         Entity root = vehicleOwned ? vehicle : player;
         return "{\"status\":\"complete\",\"player\":" + quote(player.getName())
@@ -1214,6 +1341,10 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 + ",\"vehicle\":" + (vehicleOwned ? quote(vehicle.getUniqueId().toString()) : "null")
                 + ",\"vehicleObservation\":" + quote(vehicle == null ? "none" : vehicleOwned ? "owned" : "unavailable-cross-region")
                 + ",\"vehiclePassengerCheck\":" + (vehicleOwned ? Boolean.toString(vehicle.getPassengers().contains(player)) : "null")
+                + ",\"seatTracked\":" + (seat != null)
+                + ",\"seatIndexConsistent\":" + seatIndexConsistent
+                + ",\"seatHelper\":" + (seatHelperOwned ? quote(seatHelper.getUniqueId().toString()) : "null")
+                + ",\"seatVehicleLinked\":" + seatVehicleLinked
                 + ",\"playerSitTracked\":" + tracked
                 + ",\"onGround\":" + player.isOnGround()
                 + ",\"gliding\":" + player.isGliding()
@@ -1357,6 +1488,35 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private record EventRecord(String type, String subject, String related, String reason, long atNanos, String thread, long threadId) { }
+
+    private static final class SeatReplacementAttempt {
+        private final String id;
+        private final Seat oldSeat;
+        private final UUID oldHelperId;
+        private volatile boolean preObserved;
+        private volatile boolean preOwner;
+        private volatile boolean preCreateReturnedNull;
+        private volatile boolean preOldEntityIndex;
+        private volatile boolean preOldBlockIndex;
+        private volatile boolean preVehiclePreserved;
+        private volatile long preThreadId = -1;
+        private volatile boolean postObserved;
+        private volatile boolean postOwner;
+        private volatile boolean oldIndexesRemovedBeforeReplacement;
+        private volatile boolean replacementCreated;
+        private volatile boolean replacementEntityIndex;
+        private volatile boolean replacementBlockIndex;
+        private volatile boolean replacementVehicleLinked;
+        private volatile long postThreadId = -1;
+        private volatile Seat replacement;
+        private volatile UUID replacementHelperId;
+
+        private SeatReplacementAttempt(String id, Seat oldSeat, UUID oldHelperId) {
+            this.id = id;
+            this.oldSeat = oldSeat;
+            this.oldHelperId = oldHelperId;
+        }
+    }
 
     private final class SchedulerContractRun {
         private final String id;

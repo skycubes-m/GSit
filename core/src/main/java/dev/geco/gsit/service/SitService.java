@@ -42,7 +42,7 @@ public class SitService {
     private final Object seatStateLock = new Object();
     private final HashMap<UUID, Seat> seats = new HashMap<>();
     private final HashMap<Block, Set<Seat>> blockSeats = new HashMap<>();
-    private final Set<UUID> entitiesBeingRemoved = new HashSet<>();
+    private final Map<UUID, Object> entitiesBeingRemoved = new HashMap<>();
     private int sitCount = 0;
     private long sitTime = 0;
 
@@ -113,7 +113,7 @@ public class SitService {
     public Seat createSeat(Block block, LivingEntity entity, boolean canRotate, double xOffset, double yOffset, double zOffset, float seatRotation, boolean sitInBlockCenter) {
         UUID entityId = entity.getUniqueId();
         synchronized(seatStateLock) {
-            if(seats.containsKey(entityId) || entitiesBeingRemoved.contains(entityId)) return null;
+            if(seats.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return null;
         }
 
         Location returnLocation = entity.getLocation();
@@ -154,7 +154,7 @@ public class SitService {
     }
 
     private boolean indexSeatLocked(Seat seat, UUID entityId) {
-        if(seats.containsKey(entityId) || entitiesBeingRemoved.contains(entityId)) return false;
+        if(seats.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return false;
 
         Block block = seat.getBlock();
         Set<Seat> blockSeatList = blockSeats.get(block);
@@ -213,7 +213,7 @@ public class SitService {
         Block oldBlock;
         Location oldLocation;
         synchronized(seatStateLock) {
-            if(seats.get(entityId) != seat || entitiesBeingRemoved.contains(entityId)) return;
+            if(seats.get(entityId) != seat || entitiesBeingRemoved.containsKey(entityId)) return;
             oldBlock = seat.getBlock();
             oldLocation = seat.getLocation();
         }
@@ -222,7 +222,7 @@ public class SitService {
         boolean sameBlock = oldBlock.equals(newBlock);
         Location newLocation = oldLocation.add(blockDirection.getModX(), blockDirection.getModY(), blockDirection.getModZ());
         synchronized(seatStateLock) {
-            if(seats.get(entityId) != seat || entitiesBeingRemoved.contains(entityId) || seat.getBlock() != oldBlock) return;
+            if(seats.get(entityId) != seat || entitiesBeingRemoved.containsKey(entityId) || seat.getBlock() != oldBlock) return;
             if(!sameBlock) {
                 Set<Seat> newBlockSeatList = blockSeats.get(newBlock);
                 boolean newBlockEntry = newBlockSeatList == null;
@@ -253,13 +253,14 @@ public class SitService {
     public boolean removeSeat(Seat seat, StopReason stopReason, boolean useSafeDismount) {
         Entity entity = seat.getEntity();
         UUID entityId = entity.getUniqueId();
+        Object removalReservation = new Object();
         Block indexedBlock;
         synchronized(seatStateLock) {
-            if(entitiesBeingRemoved.contains(entityId)) return false;
+            if(entitiesBeingRemoved.containsKey(entityId)) return false;
             indexedBlock = seat.getBlock();
             Set<Seat> blockSeatList = blockSeats.get(indexedBlock);
             if(seats.get(entityId) != seat && (blockSeatList == null || !blockSeatList.contains(seat))) return false;
-            entitiesBeingRemoved.add(entityId);
+            entitiesBeingRemoved.put(entityId, removalReservation);
         }
 
         try {
@@ -283,13 +284,14 @@ public class SitService {
                 throw failure;
             }
             gSitMain.getTaskService().removeEntity(seat.getSeatEntity());
-            Bukkit.getPluginManager().callEvent(new EntityStopSitEvent(seat, stopReason));
             if(removedEntityIndex) {
                 synchronized(seatStateLock) { sitTime += seat.getLifetimeInNanoSeconds(); }
             }
+            synchronized(seatStateLock) { entitiesBeingRemoved.remove(entityId, removalReservation); }
+            Bukkit.getPluginManager().callEvent(new EntityStopSitEvent(seat, stopReason));
             return true;
         } finally {
-            synchronized(seatStateLock) { entitiesBeingRemoved.remove(entityId); }
+            synchronized(seatStateLock) { entitiesBeingRemoved.remove(entityId, removalReservation); }
         }
     }
 
