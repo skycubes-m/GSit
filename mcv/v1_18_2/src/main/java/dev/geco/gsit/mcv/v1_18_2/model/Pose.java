@@ -264,7 +264,7 @@ public class Pose implements dev.geco.gsit.model.Pose {
     }
 
     private void startUpdate() {
-        taskId = gSitMain.getTaskService().runAtFixedRateGlobal(() -> {
+        taskId = gSitMain.getTaskService().runAtFixedRate(() -> {
             Set<Player> currentNearbyPlayers = getNearbyPlayers();
 
             for(Player nearbyPlayer : currentNearbyPlayers) {
