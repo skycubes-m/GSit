@@ -1,6 +1,7 @@
 package dev.geco.gsit.integration;
 
 import dev.geco.gsit.GSitMain;
+import dev.geco.gsit.api.GSitAPI;
 import dev.geco.gsit.api.event.EntitySitEvent;
 import dev.geco.gsit.api.event.EntityStopSitEvent;
 import dev.geco.gsit.api.event.GSitLoadedEvent;
@@ -12,6 +13,7 @@ import dev.geco.gsit.api.event.PlayerPoseEvent;
 import dev.geco.gsit.api.event.PlayerStopCrawlEvent;
 import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerStopPoseEvent;
+import dev.geco.gsit.model.Seat;
 import dev.geco.gsit.service.PlayerSitService;
 import dev.geco.gsit.service.TaskService;
 import java.lang.invoke.MethodHandles;
@@ -173,7 +175,23 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 record("sit_start", "<unobserved>", null, "player is not owned by event region");
                 return;
             }
-            Entity seatEntity = event.getSeat().getSeatEntity();
+            Seat seat = event.getSeat();
+            UUID playerId = player.getUniqueId();
+            boolean entityIndex = GSitAPI.getSeatByEntity(player) == seat;
+            Map<UUID, Seat> allSeatsSnapshot = GSitAPI.getAllSeats();
+            boolean allSeatsIndex = allSeatsSnapshot.get(playerId) == seat;
+            allSeatsSnapshot.remove(playerId);
+            boolean allSeatsSnapshotDetached = GSitAPI.getAllSeats().get(playerId) == seat;
+            Set<Seat> blockSeatsSnapshot = GSitAPI.getSeatsByBlock(seat.getBlock());
+            boolean blockIndex = blockSeatsSnapshot.contains(seat);
+            blockSeatsSnapshot.remove(seat);
+            boolean blockSnapshotDetached = GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+            boolean indexesConsistent = entityIndex && allSeatsIndex && allSeatsSnapshotDetached
+                    && blockIndex && blockSnapshotDetached;
+            String playerName = player.getName();
+            record("seat_index_start", playerName, null, indexesConsistent ? null : "seat indexes or detached snapshots disagreed");
+
+            Entity seatEntity = seat.getSeatEntity();
             boolean owned = getServer().isOwnedByCurrentRegion(seatEntity);
             String helperId = null;
             if (owned) {
@@ -182,7 +200,6 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 playerSeatHelpers.put(player.getUniqueId(), uuid);
                 helperId = uuid.toString();
             }
-            String playerName = player.getName();
             record("sit_start", playerName, helperId, owned ? null : "seat entity is not owned by event region");
             SitOverlap overlap = sitOverlap.get();
             if (overlap != null) {
@@ -198,6 +215,12 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 record("sit_stop", "<unobserved>", null, "player is not owned by event region");
                 return;
             }
+            Seat seat = event.getSeat();
+            UUID playerId = player.getUniqueId();
+            boolean indexesCleared = GSitAPI.getSeatByEntity(player) == null
+                    && !GSitAPI.getAllSeats().containsKey(playerId)
+                    && !GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+            record("seat_index_stop", player.getName(), null, indexesCleared ? null : "seat remained in an index after removal");
             UUID helperId = playerSeatHelpers.remove(player.getUniqueId());
             if (helperId != null) markHelperStopped(helperId);
             record("sit_stop", player.getName(), helperId == null ? null : helperId.toString(), event.getReason().name());
@@ -292,6 +315,12 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     requestState(args[1], requirePlayer(args[2]));
                     sender.sendMessage(acceptedJson(args[1]));
                 }
+                case "sit-count" -> sender.sendMessage("{\"status\":\"complete\",\"sitCount\":" + gsitMain().getSitService().getSitCount() + "}");
+                case "attempt-duplicate-seat" -> {
+                    requireArgs(args, 3);
+                    requestDuplicateSeat(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
                 case "scheduler-contract" -> {
                     requireArgs(args, 4);
                     requestSchedulerContract(args[1], requirePlayer(args[2]), requirePlayer(args[3]));
@@ -351,6 +380,30 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
     private void requestState(String id, Player player) {
         runOnEntity(player, id, () -> stateJson(player), "state");
+    }
+
+    private void requestDuplicateSeat(String id, Player player) {
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            Seat currentSeat = GSitAPI.getSeatByEntity(player);
+            if (currentSeat == null) return "{\"status\":\"failed\",\"reason\":\"player has no indexed seat\"}";
+
+            int sitCountBefore = gsitMain().getSitService().getSitCount();
+            Entity vehicleBefore = player.getVehicle();
+            UUID vehicleBeforeId = vehicleBefore == null ? null : vehicleBefore.getUniqueId();
+            Seat duplicateSeat = GSitAPI.createSeat(currentSeat.getBlock(), player);
+            Entity vehicleAfter = player.getVehicle();
+            UUID vehicleAfterId = vehicleAfter == null ? null : vehicleAfter.getUniqueId();
+            boolean seatPreserved = GSitAPI.getSeatByEntity(player) == currentSeat
+                    && GSitAPI.getAllSeats().get(player.getUniqueId()) == currentSeat
+                    && GSitAPI.getSeatsByBlock(currentSeat.getBlock()).contains(currentSeat);
+            boolean vehiclePreserved = Objects.equals(vehicleBeforeId, vehicleAfterId);
+            boolean sitCountPreserved = gsitMain().getSitService().getSitCount() == sitCountBefore;
+            return "{\"status\":\"complete\",\"createReturnedNull\":" + (duplicateSeat == null)
+                    + ",\"existingSeatPreserved\":" + seatPreserved
+                    + ",\"vehiclePreserved\":" + vehiclePreserved
+                    + ",\"sitCountPreserved\":" + sitCountPreserved + "}";
+        }, "duplicate-seat");
     }
 
     private void requestSchedulerContract(String id, Player player, Player otherPlayer) {

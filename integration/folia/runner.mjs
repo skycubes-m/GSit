@@ -892,6 +892,10 @@ async function executePlatform(platform, jars, options) {
 
     await runScenario('Sit start/stop, actual operation overlap, and seat helper cleanup', async () => {
       await prepareScenario(false)
+      const sitCountBefore = await probe('sit-count')
+      if (sitCountBefore.status !== 'complete' || !Number.isInteger(sitCountBefore.sitCount)) {
+        throw new Error(`GSit sit count was unavailable before seat creation: ${JSON.stringify(sitCountBefore)}`)
+      }
       const overlapId = `sitoverlap${randomBytes(4).toString('hex')}`
       if (platform === 'folia') {
         const armed = await probe(`sit-overlap ${overlapId} GSitA0Alice GSitA0Bob`)
@@ -910,6 +914,10 @@ async function executePlatform(platform, jars, options) {
         throw new Error(`${error.message}; Folia creation-entry observations: ${JSON.stringify(overlapState)}`)
       }
       const helperIds = startEvents.map(event => event.related)
+      const seatIndexStartEvents = await Promise.all(playerNames.map(username => assertEvent('seat_index_start', username)))
+      for (const event of seatIndexStartEvents) {
+        requireProduct(event.reason === null, 'GSit seat indexes or public snapshots disagreed after concurrent creation', event)
+      }
       if (helperIds.some(id => typeof id !== 'string') || new Set(helperIds).size !== playerNames.length) {
         throw new ScenarioBlocked(`probe did not safely capture distinct seat helper UUIDs: ${JSON.stringify(startEvents)}`)
       }
@@ -924,6 +932,29 @@ async function executePlatform(platform, jars, options) {
         skipScenario('overlapping GSit operations on separate regions', 'Paper does not have independently ticking regions')
       }
 
+      const sitCountAfterCreate = await probe('sit-count')
+      requireProduct(sitCountAfterCreate.status === 'complete'
+        && sitCountAfterCreate.sitCount === sitCountBefore.sitCount + playerNames.length,
+      'concurrent seat creation did not increment the cumulative sit count once per seat',
+      { before: sitCountBefore, after: sitCountAfterCreate })
+
+      const duplicateId = `duplicateSeat${randomBytes(4).toString('hex')}`
+      const duplicateAccepted = await probe(`attempt-duplicate-seat ${duplicateId} GSitA0Alice`)
+      if (duplicateAccepted.status !== 'scheduled') {
+        throw new Error(`duplicate seat guard was not scheduled on the player owner: ${JSON.stringify(duplicateAccepted)}`)
+      }
+      const duplicateAttempt = await awaitProbeResult(duplicateId)
+      requireProduct(duplicateAttempt.status === 'complete'
+        && duplicateAttempt.createReturnedNull === true
+        && duplicateAttempt.existingSeatPreserved === true
+        && duplicateAttempt.vehiclePreserved === true
+        && duplicateAttempt.sitCountPreserved === true,
+      'duplicate seat creation changed an existing seat, passenger link, or cumulative count', duplicateAttempt)
+      const sitCountAfterDuplicate = await probe('sit-count')
+      requireProduct(sitCountAfterDuplicate.status === 'complete'
+        && sitCountAfterDuplicate.sitCount === sitCountAfterCreate.sitCount,
+      'rejected duplicate seat creation changed the cumulative sit count', sitCountAfterDuplicate)
+
       const seatedStates = await Promise.all(playerNames.map(captureState))
       for (const state of seatedStates) {
         if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
@@ -937,6 +968,10 @@ async function executePlatform(platform, jars, options) {
       }
       await Promise.all(playerNames.map(username => clients.get(username).chat('/sit')))
       const stopEvents = await Promise.all(playerNames.map(username => assertEvent('sit_stop', username)))
+      const seatIndexStopEvents = await Promise.all(playerNames.map(username => assertEvent('seat_index_stop', username)))
+      for (const event of seatIndexStopEvents) {
+        requireProduct(event.reason === null, 'GSit retained a seat index after concurrent cleanup', event)
+      }
       for (let index = 0; index < helperIds.length; index++) {
         if (stopEvents[index].related !== helperIds[index]) {
           throw new ScenarioBlocked(`seat helper UUID changed between start and stop: ${JSON.stringify({ start: startEvents[index], stop: stopEvents[index] })}`)
@@ -946,7 +981,11 @@ async function executePlatform(platform, jars, options) {
         record.diagnostics.seatHelperRemoval.push(removal)
       }
       for (const username of playerNames) await awaitDetachedState(username, `${username} seat passenger cleanup`)
-      record.assertions.push('two real players completed GSit seat lifecycle and UUID-based helper removal was independently confirmed')
+      const sitCountAfterStop = await probe('sit-count')
+      requireProduct(sitCountAfterStop.status === 'complete'
+        && sitCountAfterStop.sitCount === sitCountAfterCreate.sitCount,
+      'seat removal changed the cumulative sit count', sitCountAfterStop)
+      record.assertions.push('two real players completed concurrent seat creation and cleanup; both indexes and detached API snapshots agreed, duplicate creation preserved its existing seat, cumulative sit counts remained correct, and helper removal was independently confirmed')
     }, recoverFixture)
 
     await runScenario('multi-packet RCON response framing with real GSit events', async () => {

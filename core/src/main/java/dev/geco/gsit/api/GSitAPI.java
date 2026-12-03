@@ -65,10 +65,10 @@ public class GSitAPI {
     }
 
     /**
-     * Gets all seats
+     * Gets a detached snapshot of all seats
      * @author Gecolay
      * @since 2.0.0
-     * @return Map of all seats
+     * @return Snapshot map of all seats
      */
     public static @NotNull HashMap<UUID, Seat> getAllSeats() {
         return getInstance().getSitService().getAllSeats();
