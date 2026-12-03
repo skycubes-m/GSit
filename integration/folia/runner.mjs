@@ -1069,6 +1069,91 @@ async function executePlatform(platform, jars, options) {
       record.assertions.push('a real same-owner pre-stop listener could not duplicate the reserved seat; the public stop listener re-seated Alice after the old indexes and helper cleanup submission, and an owner-scheduled observation after the original removal returned confirmed the replacement indexes and passenger link survived old cleanup')
     }, recoverFixture)
 
+    const verifySeatCreationAndCleanup = async (result, expectedHelperId = undefined) => {
+      const startEvent = await awaitEventCount('sit_start', 'GSitA0Alice', 1)
+      const indexEvent = await awaitEventCount('seat_index_start', 'GSitA0Alice', 1)
+      requireProduct(indexEvent.reason === null && (expectedHelperId === undefined || startEvent.related === expectedHelperId),
+        'accepted seat creation did not produce one consistently indexed helper', { result, startEvent, indexEvent })
+      const state = await captureState('GSitA0Alice')
+      if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
+        || treeHasUnavailableEntity(state.passengerTree)) {
+        throw new ScenarioBlocked(`created seat state could not be safely observed from Alice's owner: ${JSON.stringify(state)}`)
+      }
+      requireProduct(state.seatTracked === true && state.seatIndexConsistent === true
+        && state.seatHelper === startEvent.related && state.seatVehicleLinked === true
+        && state.vehicle === startEvent.related && state.vehiclePassengerCheck === true,
+      'created seat was not the sole indexed passenger helper', state)
+
+      await clients.get('GSitA0Alice').chat('/sit')
+      const stopEvent = await awaitEventCount('sit_stop', 'GSitA0Alice', 1)
+      const stopIndexEvent = await awaitEventCount('seat_index_stop', 'GSitA0Alice', 1)
+      requireProduct(stopEvent.related === startEvent.related && stopIndexEvent.reason === null,
+        'created seat did not complete its own indexed stop lifecycle', { startEvent, stopEvent, stopIndexEvent })
+      await awaitHelperRemoved(startEvent.related, `seat helper ${startEvent.related} removal after creation contract`)
+      const detached = await awaitDetachedState('GSitA0Alice', 'seat creation contract cleanup')
+      requireProduct(detached.seatTracked === false && detached.seatIndexConsistent === true,
+        'seat creation contract cleanup left an index behind', detached)
+      return startEvent
+    }
+
+    await runScenario('same-owner PreEntitySitEvent reentrancy reserves seat admission', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatReentry${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} reentrant GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat creation reentrancy probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'reentrant' && result.owner === true
+        && result.preEventCount === 1 && result.reentrantCreateReturnedNull === true
+        && result.outerCreated === true && result.outerEntityIndex === true && result.outerBlockIndex === true
+        && result.passengerLinked === true && result.sitEventCount === 1 && result.helperCount === 1
+        && result.helpersOwned === true && result.sitCountDelta === 1
+        && before.status === 'complete' && result.sitHelperId !== null,
+      'reentrant PreEntitySitEvent creation did not admit exactly one mounted and indexed helper', result)
+      const startEvent = await verifySeatCreationAndCleanup(result, result.sitHelperId)
+      record.assertions.push("on Alice's owner thread, a one-shot PreEntitySitEvent listener re-entered createSeat and was rejected; the outer call admitted one helper, consistent indexes and the passenger link, then cleaned up")
+      record.diagnostics.seatCreationReentry = { result, startEvent }
+    }, recoverFixture)
+
+    await runScenario('cancelled seat creation releases its reservation', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatCancel${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} cancel GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat cancellation probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'cancel' && result.owner === true
+        && result.preEventCount === 1 && result.reentrantCreateReturnedNull === true && result.cancelled === true
+        && result.sitEventsBeforeRetry === 0 && result.cleanAfterCancel === true
+        && result.helperCountAfterCancel === 0 && result.cancelHelpersOwned === true
+        && result.retryCreated === true && result.retryEntityIndex === true && result.retryBlockIndex === true
+        && result.retryPassengerLinked === true && result.retryHelperCount === 1 && result.retryHelpersOwned === true
+        && result.sitCountDelta === 1 && before.status === 'complete',
+      'cancelled PreEntitySitEvent left creation state behind or blocked a later seat', result)
+      const startEvent = await verifySeatCreationAndCleanup(result)
+      record.assertions.push('a same-owner reentrant attempt remained rejected during a cancelled PreEntitySitEvent, and a subsequent create succeeded with one indexed, mounted helper')
+      record.diagnostics.seatCreationCancellation = { result, startEvent }
+    }, recoverFixture)
+
+    await runScenario('failed seat creation releases its reservation', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatFailure${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} failure GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat failure probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'failure' && result.owner === true
+        && result.failureObserved === true && result.cleanAfterFailure === true
+        && result.helperCountAfterFailure === 0 && result.failureHelpersOwned === true
+        && result.retryCreated === true && result.retryEntityIndex === true && result.retryBlockIndex === true
+        && result.retryPassengerLinked === true && result.retryHelperCount === 1 && result.retryHelpersOwned === true
+        && result.sitCountDelta === 1 && before.status === 'complete',
+      'failed seat creation left state behind or blocked a later valid seat', result)
+      const startEvent = await verifySeatCreationAndCleanup(result)
+      record.assertions.push('an owner-thread exception after the reservation was acquired cleared it, and a subsequent valid create succeeded with one indexed, mounted helper')
+      record.diagnostics.seatCreationFailure = { result, startEvent }
+    }, recoverFixture)
+
     await runScenario('multi-packet RCON response framing with real GSit events', async () => {
       await prepareScenario(true)
       const client = clients.get('GSitA0Alice')

@@ -42,6 +42,7 @@ public class SitService {
     private final Object seatStateLock = new Object();
     private final HashMap<UUID, Seat> seats = new HashMap<>();
     private final HashMap<Block, Set<Seat>> blockSeats = new HashMap<>();
+    private final Map<UUID, Object> entitiesBeingCreated = new HashMap<>();
     private final Map<UUID, Object> entitiesBeingRemoved = new HashMap<>();
     private int sitCount = 0;
     private long sitTime = 0;
@@ -112,49 +113,62 @@ public class SitService {
 
     public Seat createSeat(Block block, LivingEntity entity, boolean canRotate, double xOffset, double yOffset, double zOffset, float seatRotation, boolean sitInBlockCenter) {
         UUID entityId = entity.getUniqueId();
+        Object creationReservation = new Object();
         synchronized(seatStateLock) {
-            if(seats.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return null;
+            if(seats.containsKey(entityId) || entitiesBeingCreated.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return null;
+            entitiesBeingCreated.put(entityId, creationReservation);
         }
 
-        Location returnLocation = entity.getLocation();
-        Location seatLocation = getSeatLocation(block, returnLocation, xOffset, yOffset, zOffset, sitInBlockCenter);
-        if(!gSitMain.getEntityUtil().isSitLocationValid(seatLocation)) return null;
-
-        PreEntitySitEvent preEntitySitEvent = new PreEntitySitEvent(entity, block);
-        Bukkit.getPluginManager().callEvent(preEntitySitEvent);
-        if(preEntitySitEvent.isCancelled()) return null;
-
-        seatLocation.setYaw(seatRotation);
-        Entity seatEntity = gSitMain.getEntityUtil().createSeatEntity(seatLocation, entity, canRotate);
-        if(seatEntity == null) return null;
-
-        Seat seat = new Seat(block, seatLocation, entity, seatEntity, returnLocation);
         try {
-            if(gSitMain.getConfigService().CUSTOM_MESSAGE && entity instanceof Player) gSitMain.getMessageService().sendActionBarMessage((Player) entity, "Messages.action-sit-info");
-        } catch(RuntimeException | Error failure) {
-            removeFailedSeatEntity(seatEntity, failure);
-            throw failure;
-        }
+            Location returnLocation = entity.getLocation();
+            Location seatLocation = getSeatLocation(block, returnLocation, xOffset, yOffset, zOffset, sitInBlockCenter);
+            if(!gSitMain.getEntityUtil().isSitLocationValid(seatLocation)) return null;
 
-        boolean indexed;
-        try {
-            synchronized(seatStateLock) { indexed = indexSeatLocked(seat, entityId); }
-        } catch(RuntimeException | Error failure) {
-            removeFailedSeatEntity(seatEntity, failure);
-            throw failure;
-        }
-        if(!indexed) {
-            gSitMain.getTaskService().removeEntity(seatEntity);
-            return null;
-        }
+            PreEntitySitEvent preEntitySitEvent = new PreEntitySitEvent(entity, block);
+            Bukkit.getPluginManager().callEvent(preEntitySitEvent);
+            if(preEntitySitEvent.isCancelled()) return null;
 
-        Bukkit.getPluginManager().callEvent(new EntitySitEvent(seat));
+            seatLocation.setYaw(seatRotation);
+            Entity seatEntity = gSitMain.getEntityUtil().createSeatEntity(seatLocation, entity, canRotate);
+            if(seatEntity == null) return null;
 
-        return seat;
+            Seat seat = new Seat(block, seatLocation, entity, seatEntity, returnLocation);
+            try {
+                if(gSitMain.getConfigService().CUSTOM_MESSAGE && entity instanceof Player) gSitMain.getMessageService().sendActionBarMessage((Player) entity, "Messages.action-sit-info");
+            } catch(RuntimeException | Error failure) {
+                removeFailedSeatEntity(seatEntity, failure);
+                throw failure;
+            }
+
+            boolean indexed;
+            try {
+                synchronized(seatStateLock) { indexed = indexSeatLocked(seat, entityId, creationReservation); }
+            } catch(RuntimeException | Error failure) {
+                removeFailedSeatEntity(seatEntity, failure);
+                throw failure;
+            }
+            if(!indexed) {
+                gSitMain.getTaskService().removeEntity(seatEntity);
+                return null;
+            }
+
+            releaseCreationReservation(entityId, creationReservation);
+            Bukkit.getPluginManager().callEvent(new EntitySitEvent(seat));
+
+            return seat;
+        } finally {
+            releaseCreationReservation(entityId, creationReservation);
+        }
     }
 
-    private boolean indexSeatLocked(Seat seat, UUID entityId) {
-        if(seats.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return false;
+    private void releaseCreationReservation(UUID entityId, Object creationReservation) {
+        synchronized(seatStateLock) {
+            if(entitiesBeingCreated.get(entityId) == creationReservation) entitiesBeingCreated.remove(entityId);
+        }
+    }
+
+    private boolean indexSeatLocked(Seat seat, UUID entityId, Object creationReservation) {
+        if(entitiesBeingCreated.get(entityId) != creationReservation || seats.containsKey(entityId) || entitiesBeingRemoved.containsKey(entityId)) return false;
 
         Block block = seat.getBlock();
         Set<Seat> blockSeatList = blockSeats.get(block);

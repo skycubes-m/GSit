@@ -16,6 +16,7 @@ import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerStopPoseEvent;
 import dev.geco.gsit.model.Seat;
 import dev.geco.gsit.service.PlayerSitService;
+import dev.geco.gsit.service.SitService;
 import dev.geco.gsit.service.TaskService;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -47,6 +48,7 @@ import net.kyori.adventure.key.Key;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -79,6 +81,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     private final ConcurrentLinkedQueue<EventRecord> events = new ConcurrentLinkedQueue<>();
     private final ConcurrentMap<String, String> results = new ConcurrentHashMap<>();
     private final AtomicReference<SitOverlap> sitOverlap = new AtomicReference<>();
+    private final ConcurrentMap<UUID, SeatCreationAttempt> seatCreationAttempts = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, SeatReplacementAttempt> seatReplacementAttempts = new ConcurrentHashMap<>();
 
     @Override
@@ -161,6 +164,22 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPreEntitySit(PreEntitySitEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            SeatCreationAttempt attempt = seatCreationAttempts.get(player.getUniqueId());
+            if (attempt != null) {
+                attempt.preEventCount++;
+                attempt.owner = getServer().isOwnedByCurrentRegion(player);
+                if (attempt.owner && !attempt.reentryAttempted) {
+                    attempt.reentryAttempted = true;
+                    attempt.reentrantCreateReturnedNull = GSitAPI.createSeat(event.getBlock(), player) == null;
+                    if ("cancel".equals(attempt.mode)) {
+                        event.setCancelled(true);
+                        attempt.cancelled = true;
+                    }
+                }
+            }
+        }
+
         SitOverlap overlap = sitOverlap.get();
         if (overlap == null || !(event.getEntity() instanceof Player player)) return;
         if (!getServer().isOwnedByCurrentRegion(player)) {
@@ -228,6 +247,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 return;
             }
             Seat seat = event.getSeat();
+            SeatCreationAttempt creationAttempt = seatCreationAttempts.get(player.getUniqueId());
+            if (creationAttempt != null) creationAttempt.sitEventCount++;
             UUID playerId = player.getUniqueId();
             boolean entityIndex = GSitAPI.getSeatByEntity(player) == seat;
             Map<UUID, Seat> allSeatsSnapshot = GSitAPI.getAllSeats();
@@ -248,6 +269,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             String helperId = null;
             if (owned) {
                 UUID uuid = seatEntity.getUniqueId();
+                if (creationAttempt != null) creationAttempt.sitHelperId = uuid;
                 rememberHelperLocation(uuid, seatEntity.getLocation());
                 playerSeatHelpers.put(player.getUniqueId(), uuid);
                 helperId = uuid.toString();
@@ -400,6 +422,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     events.clear();
                     results.clear();
                     sitOverlap.set(null);
+                    seatCreationAttempts.clear();
                     seatReplacementAttempts.clear();
                     sender.sendMessage("{\"status\":\"reset\"}");
                 }
@@ -419,6 +442,11 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 case "seat-replacement" -> {
                     requireArgs(args, 3);
                     requestSeatReplacement(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "seat-creation-contract" -> {
+                    requireArgs(args, 4);
+                    requestSeatCreationContract(args[1], args[2], requirePlayer(args[3]));
                     sender.sendMessage(acceptedJson(args[1]));
                 }
                 case "scheduler-contract" -> {
@@ -521,6 +549,130 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
             }
             return "{\"status\":\"armed\",\"oldHelperId\":" + quote(attempt.oldHelperId.toString()) + "}";
         }, "seat-replacement");
+    }
+
+    private void requestSeatCreationContract(String id, String mode, Player player) {
+        if (!Set.of("reentrant", "cancel", "failure").contains(mode)) {
+            throw new IllegalArgumentException("unknown seat creation contract mode: " + mode);
+        }
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            if (GSitAPI.getSeatByEntity(player) != null || player.getVehicle() != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player was not in a clean seat state\"}";
+            }
+
+            Block block = player.getLocation().getBlock();
+            int sitCountBefore = gsitMain().getSitService().getSitCount();
+            if ("failure".equals(mode)) {
+                boolean failureObserved = false;
+                try {
+                    GSitAPI.createSeat(null, player);
+                } catch (NullPointerException expected) {
+                    failureObserved = true;
+                }
+                SeatHelperObservation afterFailureHelpers = observeSeatHelpers(player);
+                boolean cleanAfterFailure = GSitAPI.getSeatByEntity(player) == null
+                        && !GSitAPI.getAllSeats().containsKey(player.getUniqueId())
+                        && GSitAPI.getSeatsByBlock(block).isEmpty()
+                        && player.getVehicle() == null
+                        && afterFailureHelpers.allEntitiesOwned && afterFailureHelpers.count == 0;
+                Seat retry = GSitAPI.createSeat(block, player);
+                SeatHelperObservation retryHelpers = observeSeatHelpers(player);
+                return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                        + ",\"owner\":" + getServer().isOwnedByCurrentRegion(player)
+                        + ",\"failureObserved\":" + failureObserved
+                        + ",\"cleanAfterFailure\":" + cleanAfterFailure
+                        + ",\"helperCountAfterFailure\":" + afterFailureHelpers.count
+                        + ",\"failureHelpersOwned\":" + afterFailureHelpers.allEntitiesOwned
+                        + ",\"retryCreated\":" + (retry != null)
+                        + ",\"retryEntityIndex\":" + (retry != null && GSitAPI.getSeatByEntity(player) == retry
+                        && GSitAPI.getAllSeats().get(player.getUniqueId()) == retry)
+                        + ",\"retryBlockIndex\":" + (retry != null && GSitAPI.getSeatsByBlock(block).contains(retry))
+                        + ",\"retryPassengerLinked\":" + isPlayerMountedOnSeat(player, retry)
+                        + ",\"retryHelperCount\":" + retryHelpers.count
+                        + ",\"retryHelpersOwned\":" + retryHelpers.allEntitiesOwned
+                        + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+            }
+
+            SeatCreationAttempt attempt = new SeatCreationAttempt(mode);
+            UUID playerId = player.getUniqueId();
+            if (seatCreationAttempts.putIfAbsent(playerId, attempt) != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player already has an armed seat creation attempt\"}";
+            }
+
+            Seat created;
+            try {
+                created = GSitAPI.createSeat(block, player);
+            } finally {
+                seatCreationAttempts.remove(playerId, attempt);
+            }
+
+            if ("cancel".equals(mode)) {
+                SeatHelperObservation afterCancelHelpers = observeSeatHelpers(player);
+                boolean cleanAfterCancel = created == null
+                        && GSitAPI.getSeatByEntity(player) == null
+                        && !GSitAPI.getAllSeats().containsKey(playerId)
+                        && GSitAPI.getSeatsByBlock(block).isEmpty()
+                        && player.getVehicle() == null
+                        && afterCancelHelpers.allEntitiesOwned && afterCancelHelpers.count == 0;
+                Seat retry = GSitAPI.createSeat(block, player);
+                SeatHelperObservation retryHelpers = observeSeatHelpers(player);
+                return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                        + ",\"owner\":" + attempt.owner
+                        + ",\"preEventCount\":" + attempt.preEventCount
+                        + ",\"reentrantCreateReturnedNull\":" + attempt.reentrantCreateReturnedNull
+                        + ",\"cancelled\":" + attempt.cancelled
+                        + ",\"sitEventsBeforeRetry\":" + attempt.sitEventCount
+                        + ",\"cleanAfterCancel\":" + cleanAfterCancel
+                        + ",\"helperCountAfterCancel\":" + afterCancelHelpers.count
+                        + ",\"cancelHelpersOwned\":" + afterCancelHelpers.allEntitiesOwned
+                        + ",\"retryCreated\":" + (retry != null)
+                        + ",\"retryEntityIndex\":" + (retry != null && GSitAPI.getSeatByEntity(player) == retry
+                        && GSitAPI.getAllSeats().get(playerId) == retry)
+                        + ",\"retryBlockIndex\":" + (retry != null && GSitAPI.getSeatsByBlock(block).contains(retry))
+                        + ",\"retryPassengerLinked\":" + isPlayerMountedOnSeat(player, retry)
+                        + ",\"retryHelperCount\":" + retryHelpers.count
+                        + ",\"retryHelpersOwned\":" + retryHelpers.allEntitiesOwned
+                        + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+            }
+
+            SeatHelperObservation helpers = observeSeatHelpers(player);
+            return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                    + ",\"owner\":" + attempt.owner
+                    + ",\"preEventCount\":" + attempt.preEventCount
+                    + ",\"reentrantCreateReturnedNull\":" + attempt.reentrantCreateReturnedNull
+                    + ",\"outerCreated\":" + (created != null)
+                    + ",\"outerEntityIndex\":" + (created != null && GSitAPI.getSeatByEntity(player) == created
+                    && GSitAPI.getAllSeats().get(playerId) == created)
+                    + ",\"outerBlockIndex\":" + (created != null && GSitAPI.getSeatsByBlock(block).contains(created))
+                    + ",\"passengerLinked\":" + isPlayerMountedOnSeat(player, created)
+                    + ",\"sitEventCount\":" + attempt.sitEventCount
+                    + ",\"sitHelperId\":" + nullableQuote(attempt.sitHelperId == null ? null : attempt.sitHelperId.toString())
+                    + ",\"helperCount\":" + helpers.count
+                    + ",\"helpersOwned\":" + helpers.allEntitiesOwned
+                    + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+        }, "seat-creation-contract");
+    }
+
+    private boolean isPlayerMountedOnSeat(Player player, Seat seat) {
+        if (seat == null || !getServer().isOwnedByCurrentRegion(player)) return false;
+        Entity helper = seat.getSeatEntity();
+        if (!getServer().isOwnedByCurrentRegion(helper)) return false;
+        Entity vehicle = player.getVehicle();
+        return vehicle == helper && vehicle.getPassengers().contains(player);
+    }
+
+    private SeatHelperObservation observeSeatHelpers(Player player) {
+        int count = 0;
+        boolean allEntitiesOwned = true;
+        for (Entity nearby : player.getNearbyEntities(2d, 2d, 2d)) {
+            if (!getServer().isOwnedByCurrentRegion(nearby)) {
+                allEntitiesOwned = false;
+                continue;
+            }
+            if (nearby.getScoreboardTags().contains(SitService.SIT_TAG)) count++;
+        }
+        return new SeatHelperObservation(count, allEntitiesOwned);
     }
 
     private void requestSchedulerContract(String id, Player player, Player otherPlayer) {
@@ -1488,6 +1640,23 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private record EventRecord(String type, String subject, String related, String reason, long atNanos, String thread, long threadId) { }
+
+    private static final class SeatCreationAttempt {
+        private final String mode;
+        private int preEventCount;
+        private int sitEventCount;
+        private boolean owner;
+        private boolean reentryAttempted;
+        private boolean reentrantCreateReturnedNull;
+        private boolean cancelled;
+        private UUID sitHelperId;
+
+        private SeatCreationAttempt(String mode) {
+            this.mode = mode;
+        }
+    }
+
+    private record SeatHelperObservation(int count, boolean allEntitiesOwned) { }
 
     private static final class SeatReplacementAttempt {
         private final String id;
