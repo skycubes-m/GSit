@@ -1,23 +1,31 @@
 package dev.geco.gsit.integration;
 
 import dev.geco.gsit.GSitMain;
+import dev.geco.gsit.api.GSitAPI;
 import dev.geco.gsit.api.event.EntitySitEvent;
 import dev.geco.gsit.api.event.EntityStopSitEvent;
 import dev.geco.gsit.api.event.GSitLoadedEvent;
 import dev.geco.gsit.api.event.GSitReloadEvent;
 import dev.geco.gsit.api.event.PreEntitySitEvent;
+import dev.geco.gsit.api.event.PreEntityStopSitEvent;
 import dev.geco.gsit.api.event.PlayerCrawlEvent;
 import dev.geco.gsit.api.event.PlayerPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerPoseEvent;
 import dev.geco.gsit.api.event.PlayerStopCrawlEvent;
 import dev.geco.gsit.api.event.PlayerStopPlayerSitEvent;
 import dev.geco.gsit.api.event.PlayerStopPoseEvent;
+import dev.geco.gsit.model.Seat;
 import dev.geco.gsit.service.PlayerSitService;
+import dev.geco.gsit.service.SitService;
+import dev.geco.gsit.service.TaskService;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -33,14 +41,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import io.papermc.paper.ServerBuildInfo;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import net.kyori.adventure.key.Key;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -68,6 +81,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     private final ConcurrentLinkedQueue<EventRecord> events = new ConcurrentLinkedQueue<>();
     private final ConcurrentMap<String, String> results = new ConcurrentHashMap<>();
     private final AtomicReference<SitOverlap> sitOverlap = new AtomicReference<>();
+    private final ConcurrentMap<UUID, SeatCreationAttempt> seatCreationAttempts = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, SeatReplacementAttempt> seatReplacementAttempts = new ConcurrentHashMap<>();
 
     @Override
     public void onEnable() {
@@ -149,6 +164,22 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
     @EventHandler(priority = EventPriority.LOWEST)
     public void onPreEntitySit(PreEntitySitEvent event) {
+        if (event.getEntity() instanceof Player player) {
+            SeatCreationAttempt attempt = seatCreationAttempts.get(player.getUniqueId());
+            if (attempt != null) {
+                attempt.preEventCount++;
+                attempt.owner = getServer().isOwnedByCurrentRegion(player);
+                if (attempt.owner && !attempt.reentryAttempted) {
+                    attempt.reentryAttempted = true;
+                    attempt.reentrantCreateReturnedNull = GSitAPI.createSeat(event.getBlock(), player) == null;
+                    if ("cancel".equals(attempt.mode)) {
+                        event.setCancelled(true);
+                        attempt.cancelled = true;
+                    }
+                }
+            }
+        }
+
         SitOverlap overlap = sitOverlap.get();
         if (overlap == null || !(event.getEntity() instanceof Player player)) return;
         if (!getServer().isOwnedByCurrentRegion(player)) {
@@ -158,6 +189,56 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         overlap.arriveBefore(player.getName(), Thread.currentThread().getName(), Thread.currentThread().getId());
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPreEntityStopSit(PreEntityStopSitEvent event) {
+        if (!(event.getEntity() instanceof Player player)) return;
+        SeatReplacementAttempt attempt = seatReplacementAttempts.get(player.getUniqueId());
+        if (attempt == null || attempt.oldSeat != event.getSeat()) return;
+        if (!getServer().isOwnedByCurrentRegion(player)) return;
+
+        Seat indexedSeat = GSitAPI.getSeatByEntity(player);
+        boolean oldBlockIndex = GSitAPI.getSeatsByBlock(attempt.oldSeat.getBlock()).contains(attempt.oldSeat);
+        Entity vehicleBefore = player.getVehicle();
+        Seat duplicate = GSitAPI.createSeat(attempt.oldSeat.getBlock(), player);
+        Entity vehicleAfter = player.getVehicle();
+        attempt.preOwner = true;
+        attempt.preThreadId = Thread.currentThread().getId();
+        attempt.preCreateReturnedNull = duplicate == null;
+        attempt.preOldEntityIndex = indexedSeat == attempt.oldSeat;
+        attempt.preOldBlockIndex = oldBlockIndex;
+        attempt.preVehiclePreserved = vehicleBefore == vehicleAfter;
+        attempt.preObserved = true;
+    }
+
+    @EventHandler(priority = EventPriority.NORMAL)
+    public void onReplacementStopSit(EntityStopSitEvent event) {
+        if (!(event.getEntity() instanceof Player player)) return;
+        SeatReplacementAttempt attempt = seatReplacementAttempts.get(player.getUniqueId());
+        if (attempt == null || attempt.oldSeat != event.getSeat() || attempt.postObserved) return;
+        attempt.postObserved = true;
+        attempt.postOwner = getServer().isOwnedByCurrentRegion(player);
+        attempt.postThreadId = Thread.currentThread().getId();
+        attempt.oldIndexesRemovedBeforeReplacement = GSitAPI.getSeatByEntity(player) != attempt.oldSeat
+                && GSitAPI.getAllSeats().get(player.getUniqueId()) != attempt.oldSeat
+                && !GSitAPI.getSeatsByBlock(attempt.oldSeat.getBlock()).contains(attempt.oldSeat);
+
+        Seat replacement = GSitAPI.createSeat(attempt.oldSeat.getBlock(), player);
+        attempt.replacement = replacement;
+        attempt.replacementCreated = replacement != null;
+        if (replacement != null) {
+            Entity replacementHelper = replacement.getSeatEntity();
+            boolean replacementHelperOwned = getServer().isOwnedByCurrentRegion(replacementHelper);
+            if (replacementHelperOwned) attempt.replacementHelperId = replacementHelper.getUniqueId();
+            attempt.replacementEntityIndex = GSitAPI.getSeatByEntity(player) == replacement
+                    && GSitAPI.getAllSeats().get(player.getUniqueId()) == replacement;
+            attempt.replacementBlockIndex = GSitAPI.getSeatsByBlock(replacement.getBlock()).contains(replacement);
+            Entity vehicle = player.getVehicle();
+            boolean vehicleOwned = vehicle != null && getServer().isOwnedByCurrentRegion(vehicle);
+            attempt.replacementVehicleLinked = replacementHelperOwned && vehicleOwned && vehicle == replacementHelper
+                    && vehicle.getPassengers().contains(player);
+        }
+    }
+
     @EventHandler(priority = EventPriority.MONITOR)
     public void onSit(EntitySitEvent event) {
         if (event.getEntity() instanceof Player player) {
@@ -165,16 +246,34 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 record("sit_start", "<unobserved>", null, "player is not owned by event region");
                 return;
             }
-            Entity seatEntity = event.getSeat().getSeatEntity();
+            Seat seat = event.getSeat();
+            SeatCreationAttempt creationAttempt = seatCreationAttempts.get(player.getUniqueId());
+            if (creationAttempt != null) creationAttempt.sitEventCount++;
+            UUID playerId = player.getUniqueId();
+            boolean entityIndex = GSitAPI.getSeatByEntity(player) == seat;
+            Map<UUID, Seat> allSeatsSnapshot = GSitAPI.getAllSeats();
+            boolean allSeatsIndex = allSeatsSnapshot.get(playerId) == seat;
+            allSeatsSnapshot.remove(playerId);
+            boolean allSeatsSnapshotDetached = GSitAPI.getAllSeats().get(playerId) == seat;
+            Set<Seat> blockSeatsSnapshot = GSitAPI.getSeatsByBlock(seat.getBlock());
+            boolean blockIndex = blockSeatsSnapshot.contains(seat);
+            blockSeatsSnapshot.remove(seat);
+            boolean blockSnapshotDetached = GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+            boolean indexesConsistent = entityIndex && allSeatsIndex && allSeatsSnapshotDetached
+                    && blockIndex && blockSnapshotDetached;
+            String playerName = player.getName();
+            record("seat_index_start", playerName, null, indexesConsistent ? null : "seat indexes or detached snapshots disagreed");
+
+            Entity seatEntity = seat.getSeatEntity();
             boolean owned = getServer().isOwnedByCurrentRegion(seatEntity);
             String helperId = null;
             if (owned) {
                 UUID uuid = seatEntity.getUniqueId();
+                if (creationAttempt != null) creationAttempt.sitHelperId = uuid;
                 rememberHelperLocation(uuid, seatEntity.getLocation());
                 playerSeatHelpers.put(player.getUniqueId(), uuid);
                 helperId = uuid.toString();
             }
-            String playerName = player.getName();
             record("sit_start", playerName, helperId, owned ? null : "seat entity is not owned by event region");
             SitOverlap overlap = sitOverlap.get();
             if (overlap != null) {
@@ -190,9 +289,57 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 record("sit_stop", "<unobserved>", null, "player is not owned by event region");
                 return;
             }
-            UUID helperId = playerSeatHelpers.remove(player.getUniqueId());
-            if (helperId != null) markHelperStopped(helperId);
+            Seat seat = event.getSeat();
+            UUID playerId = player.getUniqueId();
+            boolean indexesCleared = GSitAPI.getSeatByEntity(player) != seat
+                    && GSitAPI.getAllSeats().get(playerId) != seat
+                    && !GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+            record("seat_index_stop", player.getName(), null, indexesCleared ? null : "seat remained in an index after removal");
+            SeatReplacementAttempt attempt = seatReplacementAttempts.get(playerId);
+            UUID helperId = attempt != null && attempt.oldSeat == seat
+                    ? attempt.oldHelperId
+                    : playerSeatHelpers.get(playerId);
+            if (helperId != null) {
+                playerSeatHelpers.remove(playerId, helperId);
+                markHelperStopped(helperId);
+            }
             record("sit_stop", player.getName(), helperId == null ? null : helperId.toString(), event.getReason().name());
+            if (attempt != null && attempt.oldSeat == seat) {
+                boolean replacementStillIndexed = attempt.replacement != null
+                        && GSitAPI.getSeatByEntity(player) == attempt.replacement
+                        && GSitAPI.getAllSeats().get(playerId) == attempt.replacement
+                        && GSitAPI.getSeatsByBlock(attempt.replacement.getBlock()).contains(attempt.replacement);
+                UUID trackedHelperId = playerSeatHelpers.get(playerId);
+                boolean replacementTrackingPreserved = attempt.replacementHelperId != null
+                        && attempt.replacementHelperId.equals(trackedHelperId);
+                boolean ok = attempt.preOwner && attempt.preObserved && attempt.preCreateReturnedNull
+                        && attempt.preOldEntityIndex && attempt.preOldBlockIndex && attempt.preVehiclePreserved
+                        && attempt.postOwner && attempt.postObserved && attempt.oldIndexesRemovedBeforeReplacement
+                        && attempt.replacementCreated && attempt.replacementEntityIndex
+                        && attempt.replacementBlockIndex && attempt.replacementVehicleLinked
+                        && indexesCleared && replacementStillIndexed && replacementTrackingPreserved;
+                results.put(attempt.id, "{\"status\":\"complete\",\"ok\":" + ok
+                        + ",\"preOwner\":" + attempt.preOwner
+                        + ",\"preObserved\":" + attempt.preObserved
+                        + ",\"preCreateReturnedNull\":" + attempt.preCreateReturnedNull
+                        + ",\"preOldEntityIndex\":" + attempt.preOldEntityIndex
+                        + ",\"preOldBlockIndex\":" + attempt.preOldBlockIndex
+                        + ",\"preVehiclePreserved\":" + attempt.preVehiclePreserved
+                        + ",\"postOwner\":" + attempt.postOwner
+                        + ",\"postObserved\":" + attempt.postObserved
+                        + ",\"oldIndexesRemovedBeforeReplacement\":" + attempt.oldIndexesRemovedBeforeReplacement
+                        + ",\"replacementCreated\":" + attempt.replacementCreated
+                        + ",\"replacementEntityIndex\":" + attempt.replacementEntityIndex
+                        + ",\"replacementBlockIndex\":" + attempt.replacementBlockIndex
+                        + ",\"replacementVehicleLinked\":" + attempt.replacementVehicleLinked
+                        + ",\"replacementStillIndexed\":" + replacementStillIndexed
+                        + ",\"replacementTrackingPreserved\":" + replacementTrackingPreserved
+                        + ",\"oldHelperId\":" + quote(attempt.oldHelperId.toString())
+                        + ",\"replacementHelperId\":" + nullableQuote(attempt.replacementHelperId == null ? null : attempt.replacementHelperId.toString())
+                        + ",\"preThreadId\":" + attempt.preThreadId
+                        + ",\"postThreadId\":" + attempt.postThreadId + "}");
+                seatReplacementAttempts.remove(playerId, attempt);
+            }
         }
     }
 
@@ -275,6 +422,8 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                     events.clear();
                     results.clear();
                     sitOverlap.set(null);
+                    seatCreationAttempts.clear();
+                    seatReplacementAttempts.clear();
                     sender.sendMessage("{\"status\":\"reset\"}");
                 }
                 case "sessions" -> sender.sendMessage(sessionsJson());
@@ -282,6 +431,37 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 case "state" -> {
                     requireArgs(args, 3);
                     requestState(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "sit-count" -> sender.sendMessage("{\"status\":\"complete\",\"sitCount\":" + gsitMain().getSitService().getSitCount() + "}");
+                case "attempt-duplicate-seat" -> {
+                    requireArgs(args, 3);
+                    requestDuplicateSeat(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "seat-replacement" -> {
+                    requireArgs(args, 3);
+                    requestSeatReplacement(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "seat-creation-contract" -> {
+                    requireArgs(args, 4);
+                    requestSeatCreationContract(args[1], args[2], requirePlayer(args[3]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "scheduler-contract" -> {
+                    requireArgs(args, 4);
+                    requestSchedulerContract(args[1], requirePlayer(args[2]), requirePlayer(args[3]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "legacy-scheduler-contract" -> {
+                    requireArgs(args, 3);
+                    requestLegacySchedulerContract(args[1], requirePlayer(args[2]));
+                    sender.sendMessage(acceptedJson(args[1]));
+                }
+                case "disable-gsit" -> {
+                    requireArgs(args, 2);
+                    requestDisabledScheduling(args[1]);
                     sender.sendMessage(acceptedJson(args[1]));
                 }
                 case "pair-state" -> {
@@ -328,6 +508,673 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
 
     private void requestState(String id, Player player) {
         runOnEntity(player, id, () -> stateJson(player), "state");
+    }
+
+    private void requestDuplicateSeat(String id, Player player) {
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            Seat currentSeat = GSitAPI.getSeatByEntity(player);
+            if (currentSeat == null) return "{\"status\":\"failed\",\"reason\":\"player has no indexed seat\"}";
+
+            int sitCountBefore = gsitMain().getSitService().getSitCount();
+            Entity vehicleBefore = player.getVehicle();
+            UUID vehicleBeforeId = vehicleBefore == null ? null : vehicleBefore.getUniqueId();
+            Seat duplicateSeat = GSitAPI.createSeat(currentSeat.getBlock(), player);
+            Entity vehicleAfter = player.getVehicle();
+            UUID vehicleAfterId = vehicleAfter == null ? null : vehicleAfter.getUniqueId();
+            boolean seatPreserved = GSitAPI.getSeatByEntity(player) == currentSeat
+                    && GSitAPI.getAllSeats().get(player.getUniqueId()) == currentSeat
+                    && GSitAPI.getSeatsByBlock(currentSeat.getBlock()).contains(currentSeat);
+            boolean vehiclePreserved = Objects.equals(vehicleBeforeId, vehicleAfterId);
+            boolean sitCountPreserved = gsitMain().getSitService().getSitCount() == sitCountBefore;
+            return "{\"status\":\"complete\",\"createReturnedNull\":" + (duplicateSeat == null)
+                    + ",\"existingSeatPreserved\":" + seatPreserved
+                    + ",\"vehiclePreserved\":" + vehiclePreserved
+                    + ",\"sitCountPreserved\":" + sitCountPreserved + "}";
+        }, "duplicate-seat");
+    }
+
+    private void requestSeatReplacement(String id, Player player) {
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            Seat oldSeat = GSitAPI.getSeatByEntity(player);
+            if (oldSeat == null) return "{\"status\":\"failed\",\"reason\":\"player has no indexed seat\"}";
+            Entity oldHelper = oldSeat.getSeatEntity();
+            if (!getServer().isOwnedByCurrentRegion(oldHelper)) {
+                return "{\"status\":\"failed\",\"reason\":\"old seat helper is not owned by player region\"}";
+            }
+            SeatReplacementAttempt attempt = new SeatReplacementAttempt(id, oldSeat, oldHelper.getUniqueId());
+            if (seatReplacementAttempts.putIfAbsent(player.getUniqueId(), attempt) != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player already has an armed seat replacement\"}";
+            }
+            return "{\"status\":\"armed\",\"oldHelperId\":" + quote(attempt.oldHelperId.toString()) + "}";
+        }, "seat-replacement");
+    }
+
+    private void requestSeatCreationContract(String id, String mode, Player player) {
+        if (!Set.of("reentrant", "cancel", "failure").contains(mode)) {
+            throw new IllegalArgumentException("unknown seat creation contract mode: " + mode);
+        }
+        results.put(id, pendingJson(id));
+        runOnEntity(player, id, () -> {
+            if (GSitAPI.getSeatByEntity(player) != null || player.getVehicle() != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player was not in a clean seat state\"}";
+            }
+
+            Block block = player.getLocation().getBlock();
+            int sitCountBefore = gsitMain().getSitService().getSitCount();
+            if ("failure".equals(mode)) {
+                boolean failureObserved = false;
+                try {
+                    GSitAPI.createSeat(null, player);
+                } catch (NullPointerException expected) {
+                    failureObserved = true;
+                }
+                SeatHelperObservation afterFailureHelpers = observeSeatHelpers(player);
+                boolean cleanAfterFailure = GSitAPI.getSeatByEntity(player) == null
+                        && !GSitAPI.getAllSeats().containsKey(player.getUniqueId())
+                        && GSitAPI.getSeatsByBlock(block).isEmpty()
+                        && player.getVehicle() == null
+                        && afterFailureHelpers.allEntitiesOwned && afterFailureHelpers.count == 0;
+                Seat retry = GSitAPI.createSeat(block, player);
+                SeatHelperObservation retryHelpers = observeSeatHelpers(player);
+                return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                        + ",\"owner\":" + getServer().isOwnedByCurrentRegion(player)
+                        + ",\"failureObserved\":" + failureObserved
+                        + ",\"cleanAfterFailure\":" + cleanAfterFailure
+                        + ",\"helperCountAfterFailure\":" + afterFailureHelpers.count
+                        + ",\"failureHelpersOwned\":" + afterFailureHelpers.allEntitiesOwned
+                        + ",\"retryCreated\":" + (retry != null)
+                        + ",\"retryEntityIndex\":" + (retry != null && GSitAPI.getSeatByEntity(player) == retry
+                        && GSitAPI.getAllSeats().get(player.getUniqueId()) == retry)
+                        + ",\"retryBlockIndex\":" + (retry != null && GSitAPI.getSeatsByBlock(block).contains(retry))
+                        + ",\"retryPassengerLinked\":" + isPlayerMountedOnSeat(player, retry)
+                        + ",\"retryHelperCount\":" + retryHelpers.count
+                        + ",\"retryHelpersOwned\":" + retryHelpers.allEntitiesOwned
+                        + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+            }
+
+            SeatCreationAttempt attempt = new SeatCreationAttempt(mode);
+            UUID playerId = player.getUniqueId();
+            if (seatCreationAttempts.putIfAbsent(playerId, attempt) != null) {
+                return "{\"status\":\"failed\",\"reason\":\"player already has an armed seat creation attempt\"}";
+            }
+
+            Seat created;
+            try {
+                created = GSitAPI.createSeat(block, player);
+            } finally {
+                seatCreationAttempts.remove(playerId, attempt);
+            }
+
+            if ("cancel".equals(mode)) {
+                SeatHelperObservation afterCancelHelpers = observeSeatHelpers(player);
+                boolean cleanAfterCancel = created == null
+                        && GSitAPI.getSeatByEntity(player) == null
+                        && !GSitAPI.getAllSeats().containsKey(playerId)
+                        && GSitAPI.getSeatsByBlock(block).isEmpty()
+                        && player.getVehicle() == null
+                        && afterCancelHelpers.allEntitiesOwned && afterCancelHelpers.count == 0;
+                Seat retry = GSitAPI.createSeat(block, player);
+                SeatHelperObservation retryHelpers = observeSeatHelpers(player);
+                return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                        + ",\"owner\":" + attempt.owner
+                        + ",\"preEventCount\":" + attempt.preEventCount
+                        + ",\"reentrantCreateReturnedNull\":" + attempt.reentrantCreateReturnedNull
+                        + ",\"cancelled\":" + attempt.cancelled
+                        + ",\"sitEventsBeforeRetry\":" + attempt.sitEventCount
+                        + ",\"cleanAfterCancel\":" + cleanAfterCancel
+                        + ",\"helperCountAfterCancel\":" + afterCancelHelpers.count
+                        + ",\"cancelHelpersOwned\":" + afterCancelHelpers.allEntitiesOwned
+                        + ",\"retryCreated\":" + (retry != null)
+                        + ",\"retryEntityIndex\":" + (retry != null && GSitAPI.getSeatByEntity(player) == retry
+                        && GSitAPI.getAllSeats().get(playerId) == retry)
+                        + ",\"retryBlockIndex\":" + (retry != null && GSitAPI.getSeatsByBlock(block).contains(retry))
+                        + ",\"retryPassengerLinked\":" + isPlayerMountedOnSeat(player, retry)
+                        + ",\"retryHelperCount\":" + retryHelpers.count
+                        + ",\"retryHelpersOwned\":" + retryHelpers.allEntitiesOwned
+                        + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+            }
+
+            SeatHelperObservation helpers = observeSeatHelpers(player);
+            return "{\"status\":\"complete\",\"mode\":" + quote(mode)
+                    + ",\"owner\":" + attempt.owner
+                    + ",\"preEventCount\":" + attempt.preEventCount
+                    + ",\"reentrantCreateReturnedNull\":" + attempt.reentrantCreateReturnedNull
+                    + ",\"outerCreated\":" + (created != null)
+                    + ",\"outerEntityIndex\":" + (created != null && GSitAPI.getSeatByEntity(player) == created
+                    && GSitAPI.getAllSeats().get(playerId) == created)
+                    + ",\"outerBlockIndex\":" + (created != null && GSitAPI.getSeatsByBlock(block).contains(created))
+                    + ",\"passengerLinked\":" + isPlayerMountedOnSeat(player, created)
+                    + ",\"sitEventCount\":" + attempt.sitEventCount
+                    + ",\"sitHelperId\":" + nullableQuote(attempt.sitHelperId == null ? null : attempt.sitHelperId.toString())
+                    + ",\"helperCount\":" + helpers.count
+                    + ",\"helpersOwned\":" + helpers.allEntitiesOwned
+                    + ",\"sitCountDelta\":" + (gsitMain().getSitService().getSitCount() - sitCountBefore) + "}";
+        }, "seat-creation-contract");
+    }
+
+    private boolean isPlayerMountedOnSeat(Player player, Seat seat) {
+        if (seat == null || !getServer().isOwnedByCurrentRegion(player)) return false;
+        Entity helper = seat.getSeatEntity();
+        if (!getServer().isOwnedByCurrentRegion(helper)) return false;
+        Entity vehicle = player.getVehicle();
+        return vehicle == helper && vehicle.getPassengers().contains(player);
+    }
+
+    private SeatHelperObservation observeSeatHelpers(Player player) {
+        int count = 0;
+        boolean allEntitiesOwned = true;
+        for (Entity nearby : player.getNearbyEntities(2d, 2d, 2d)) {
+            if (!getServer().isOwnedByCurrentRegion(nearby)) {
+                allEntitiesOwned = false;
+                continue;
+            }
+            if (nearby.getScoreboardTags().contains(SitService.SIT_TAG)) count++;
+        }
+        return new SeatHelperObservation(count, allEntitiesOwned);
+    }
+
+    private void requestSchedulerContract(String id, Player player, Player otherPlayer) {
+        TaskService taskService = taskService();
+        GSitMain gsit = gsitMain();
+        boolean folia = gsit.isFoliaServer();
+        SchedulerContractRun contract = new SchedulerContractRun(id, folia ? 27 : 26);
+        results.put(id, pendingJson(id));
+
+        TaskService.ScheduleResult entitySubmission = taskService.runForEntity(player, () -> {
+            contract.check("platformDetection", folia == ServerBuildInfo.buildInfo()
+                    .isBrandCompatible(Key.key("papermc", "folia")));
+            try {
+                FoliaIdentityProbe.run().forEach(contract::check);
+            } catch (RuntimeException exception) {
+                for (String check : List.of("legacyBrandlessFoliaIdentity", "legacyPaperGlobalApiNegative",
+                        "legacyBukkitNegative")) contract.check(check, false);
+            }
+            contract.check("taskFeatureDetection", gsit.supportsTaskFeature()
+                    && Bukkit.getServer().getGlobalRegionScheduler() != null
+                    && Bukkit.getServer().getRegionScheduler() != null
+                    && Bukkit.getServer().getAsyncScheduler() != null);
+            boolean expectedGlobalOwner = !folia;
+            boolean entityOwned = taskService.owns(player);
+            contract.check("entity", entityOwned
+                    && entityOwned == getServer().isOwnedByCurrentRegion(player)
+                    && taskService.ownsGlobal() == expectedGlobalOwner
+                    && !taskService.isAsyncContext());
+
+            Location location = player.getLocation().clone();
+            AtomicBoolean entitySubmissionOpen = new AtomicBoolean(true);
+            TaskService.ScheduleResult entityDeferredSubmission = taskService.runForEntity(player, () ->
+                    contract.check("entityDeferred", !entitySubmissionOpen.get() && taskService.owns(player)), null);
+            entitySubmissionOpen.set(false);
+            if (entityDeferredSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("entityDeferred", false);
+
+            TaskService.ScheduleResult locationSubmission = taskService.runAtLocation(location, () -> {
+                boolean owned = taskService.owns(location);
+                contract.check("location", owned
+                        && owned == getServer().isOwnedByCurrentRegion(location)
+                        && taskService.ownsGlobal() == expectedGlobalOwner
+                        && !taskService.isAsyncContext());
+
+                AtomicBoolean locationSubmissionOpen = new AtomicBoolean(true);
+                TaskService.ScheduleResult deferred = taskService.runAtLocation(location, () ->
+                        contract.check("locationDeferred", !locationSubmissionOpen.get() && taskService.owns(location)));
+                locationSubmissionOpen.set(false);
+                if (deferred != TaskService.ScheduleResult.ACCEPTED) contract.check("locationDeferred", false);
+            });
+            if (locationSubmission != TaskService.ScheduleResult.ACCEPTED) {
+                contract.check("location", false);
+                contract.check("locationDeferred", false);
+            }
+
+            int schedulerTickAtSubmission = schedulerTickFor(player, folia);
+            TaskService.ScheduleResult delayedSubmission = taskService.runForEntityDelayed(player, () -> {
+                boolean owned = taskService.owns(player);
+                contract.check("delayed", owned
+                        && owned == getServer().isOwnedByCurrentRegion(player)
+                        && taskService.ownsGlobal() == expectedGlobalOwner
+                        && !taskService.isAsyncContext()
+                        && schedulerTickFor(player, folia) - schedulerTickAtSubmission >= 2);
+            }, null, 2);
+            if (delayedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("delayed", false);
+
+            requestRepeatingContract(taskService, player, contract, folia);
+            requestRetirementContract(taskService, player, contract);
+            requestSelfRemovalContract(taskService, player, location, contract);
+            if (folia) requestOffOwnerRemoval(taskService, player, contract);
+
+            TaskService.ScheduleResult peerSubmission = taskService.runForEntity(otherPlayer, () -> {
+                Location otherLocation = otherPlayer.getLocation().clone();
+                boolean expectedRegionOwnership = !folia;
+                contract.check("peerOwnership", otherPlayer != player && taskService.owns(otherPlayer)
+                        && taskService.owns(otherLocation)
+                        && taskService.owns(player) == expectedRegionOwnership
+                        && taskService.owns(location) == expectedRegionOwnership
+                        && taskService.owns(otherPlayer) == getServer().isOwnedByCurrentRegion(otherPlayer)
+                        && taskService.owns(otherLocation) == getServer().isOwnedByCurrentRegion(otherLocation)
+                        && taskService.owns(player) == getServer().isOwnedByCurrentRegion(player)
+                        && taskService.owns(location) == getServer().isOwnedByCurrentRegion(location));
+
+                TaskService.ScheduleResult globalSubmission = taskService.runGlobal(() -> {
+                    boolean expectedRegionOwner = !folia;
+                    boolean global = taskService.ownsGlobal();
+                    contract.check("global", global && global == getServer().isGlobalTickThread()
+                            && taskService.owns(player) == expectedRegionOwner
+                            && taskService.owns(location) == expectedRegionOwner
+                            && taskService.owns(otherPlayer) == expectedRegionOwner
+                            && taskService.owns(otherLocation) == expectedRegionOwner
+                            && taskService.owns(player) == getServer().isOwnedByCurrentRegion(player)
+                            && taskService.owns(location) == getServer().isOwnedByCurrentRegion(location)
+                            && taskService.owns(otherPlayer) == getServer().isOwnedByCurrentRegion(otherPlayer)
+                            && taskService.owns(otherLocation) == getServer().isOwnedByCurrentRegion(otherLocation)
+                            && !taskService.isAsyncContext());
+
+                    AtomicBoolean nestedGlobalOpen = new AtomicBoolean(true);
+                    TaskService.ScheduleResult nestedGlobal = taskService.runGlobal(() ->
+                            contract.check("globalDeferred", !nestedGlobalOpen.get() && taskService.ownsGlobal()));
+                    nestedGlobalOpen.set(false);
+                    if (nestedGlobal != TaskService.ScheduleResult.ACCEPTED) contract.check("globalDeferred", false);
+                });
+                if (globalSubmission != TaskService.ScheduleResult.ACCEPTED) {
+                    contract.check("global", false);
+                    contract.check("globalDeferred", false);
+                }
+
+                long asyncSubmitThread = Thread.currentThread().getId();
+                TaskService.ScheduleResult asyncSubmission = taskService.runAsync(() ->
+                        contract.check("async", taskService.isAsyncContext()
+                                && Thread.currentThread().getId() != asyncSubmitThread
+                                && !taskService.ownsGlobal()
+                                && !getServer().isGlobalTickThread()
+                                && !taskService.owns(player)
+                                && !taskService.owns(location)
+                                && !taskService.owns(otherPlayer)
+                                && !taskService.owns(otherLocation)
+                                && !getServer().isOwnedByCurrentRegion(player)
+                                && !getServer().isOwnedByCurrentRegion(location)
+                                && !getServer().isOwnedByCurrentRegion(otherPlayer)
+                                && !getServer().isOwnedByCurrentRegion(otherLocation)));
+                if (asyncSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("async", false);
+            }, () -> {
+                contract.check("peerOwnership", false);
+                contract.check("global", false);
+                contract.check("globalDeferred", false);
+                contract.check("async", false);
+            });
+            if (peerSubmission != TaskService.ScheduleResult.ACCEPTED) {
+                contract.check("peerOwnership", false);
+                contract.check("global", false);
+                contract.check("globalDeferred", false);
+                contract.check("async", false);
+            }
+
+            try {
+                TaskServiceBookkeepingProbe.run(taskService).forEach((name, passed) ->
+                        contract.check("bookkeeping." + name, passed));
+            } catch (RuntimeException exception) {
+                for (String name : List.of("retirementBeforeInstall", "callbackFailureBeforeInstall", "cancelBeforeInstall",
+                        "concurrentDoubleCancel",
+                        "cancelRetirementRace",
+                        "retirementAfterRuns", "platformCancellation", "rejectedSubmission", "throwingSubmission")) {
+                    contract.check("bookkeeping." + name, false);
+                }
+            }
+        }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"player retired before TaskService callback\"}"));
+
+        if (entitySubmission != TaskService.ScheduleResult.ACCEPTED) {
+            results.put(id, "{\"status\":\"failed\",\"reason\":\"TaskService rejected entity callback\",\"submission\":"
+                    + quote(entitySubmission.name()) + "}");
+        }
+    }
+
+    private void requestRepeatingContract(TaskService taskService, Player player, SchedulerContractRun contract, boolean folia) {
+        List<UUID> beforeScheduling = taskService.getTasks();
+        UUID snapshotSentinel = UUID.randomUUID();
+        beforeScheduling.add(snapshotSentinel);
+        boolean snapshotDetached = !taskService.getTasks().contains(snapshotSentinel);
+        AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
+        AtomicBoolean repeatingCadenceValid = new AtomicBoolean(true);
+        AtomicInteger repeatingRuns = new AtomicInteger();
+        AtomicInteger previousSchedulerTick = new AtomicInteger(schedulerTickFor(player, folia));
+        UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
+            if (!taskService.owns(player)) repeatingOwnerValid.set(false);
+            int currentSchedulerTick = schedulerTickFor(player, folia);
+            int previous = previousSchedulerTick.getAndSet(currentSchedulerTick);
+            int run = repeatingRuns.incrementAndGet();
+            if (currentSchedulerTick - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
+        }, null, 1, 2);
+        if (taskId == null) {
+            contract.check("repeating", false);
+            return;
+        }
+
+        snapshotDetached &= !beforeScheduling.contains(taskId);
+        boolean taskSnapshotDetached = snapshotDetached;
+        boolean registered = taskService.getTasks().contains(taskId);
+        TaskService.ScheduleResult cancelSubmission = taskService.runForEntityDelayed(player, () -> {
+            int countAtCancel = repeatingRuns.get();
+            taskService.cancel(taskId);
+            taskService.cancel(taskId);
+            taskService.cancel(null);
+            boolean removed = !taskService.getTasks().contains(taskId);
+            TaskService.ScheduleResult stoppedSubmission = taskService.runForEntityDelayed(player, () -> {
+                contract.check("repeating", taskSnapshotDetached && registered && removed
+                        && countAtCancel > 1 && repeatingRuns.get() == countAtCancel
+                        && repeatingOwnerValid.get() && repeatingCadenceValid.get());
+            }, null, 2);
+            if (stoppedSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
+        }, null, 8);
+        if (cancelSubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("repeating", false);
+    }
+
+    private int schedulerTickFor(Player player, boolean folia) {
+        return folia ? player.getTicksLived() : Bukkit.getCurrentTick();
+    }
+
+    private void requestSelfRemovalContract(TaskService taskService, Player player, Location location, SchedulerContractRun contract) {
+        try {
+            Entity selfRemoving = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            AtomicInteger runs = new AtomicInteger();
+            AtomicInteger retired = new AtomicInteger();
+            UUID taskId = taskService.runAtFixedRateForEntity(selfRemoving, () -> {
+                runs.incrementAndGet();
+                selfRemoving.remove();
+            }, retired::incrementAndGet, 1, 1);
+            if (taskId == null) {
+                contract.check("selfRemoval", false);
+                return;
+            }
+            TaskService.ScheduleResult verify = taskService.runForEntityDelayed(player, () -> {
+                boolean registryReleased = !taskService.getTasks().contains(taskId);
+                contract.check("selfRemoval", runs.get() == 1 && retired.get() == 0 && registryReleased);
+            }, null, 10);
+            if (verify != TaskService.ScheduleResult.ACCEPTED) contract.check("selfRemoval", false);
+        } catch (RuntimeException exception) {
+            contract.check("selfRemoval", false);
+        }
+    }
+
+    private void requestOffOwnerRemoval(TaskService taskService, Player player, SchedulerContractRun contract) {
+        try {
+            Location ownerLocation = player.getLocation().clone();
+            Entity target = player.getWorld().spawnEntity(ownerLocation, EntityType.ARMOR_STAND);
+            AtomicBoolean removalReturned = new AtomicBoolean();
+            TaskService.ScheduleResult global = taskService.runGlobal(() -> {
+                boolean offOwner = taskService.ownsGlobal() && !taskService.owns(target);
+                if (!offOwner) {
+                    contract.check("offOwnerEntityRemoval", false);
+                    return;
+                }
+
+                try {
+                    taskService.removeEntity(target);
+                    removalReturned.set(true);
+                } catch (RuntimeException exception) {
+                    contract.check("offOwnerEntityRemoval", false);
+                    return;
+                }
+
+                TaskService.ScheduleResult verify = taskService.runForEntityDelayed(target,
+                        () -> contract.check("offOwnerEntityRemoval", removalReturned.get()
+                                && taskService.owns(target) && !taskService.ownsGlobal() && !target.isValid()),
+                        () -> contract.check("offOwnerEntityRemoval", removalReturned.get()), 2);
+                if (verify == TaskService.ScheduleResult.REJECTED) {
+                    contract.check("offOwnerEntityRemoval", removalReturned.get());
+                } else if (verify != TaskService.ScheduleResult.ACCEPTED) {
+                    contract.check("offOwnerEntityRemoval", false);
+                }
+            });
+            if (global != TaskService.ScheduleResult.ACCEPTED) contract.check("offOwnerEntityRemoval", false);
+        } catch (RuntimeException exception) {
+            contract.check("offOwnerEntityRemoval", false);
+        }
+    }
+
+    private void requestRetirementContract(TaskService taskService, Player player, SchedulerContractRun contract) {
+        try {
+            Location location = player.getLocation().clone();
+            Entity retiredEntity = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            contract.retiredEntity.set(retiredEntity);
+
+            TaskService.ScheduleResult oneShotSubmission = taskService.runForEntity(retiredEntity,
+                    contract.oneShotRuns::incrementAndGet,
+                    contract.oneShotRetirements::incrementAndGet);
+            UUID repeatingTaskId = taskService.runAtFixedRateForEntity(retiredEntity,
+                    contract.retiredRepeatingRuns::incrementAndGet,
+                    contract.repeatingRetirements::incrementAndGet,
+                    1,
+                    1);
+            contract.retirementSchedulesAccepted = oneShotSubmission == TaskService.ScheduleResult.ACCEPTED
+                    && repeatingTaskId != null;
+            contract.retiredRepeatingTaskId.set(repeatingTaskId);
+            retiredEntity.remove();
+
+            TaskService.ScheduleResult verifySubmission = taskService.runForEntityDelayed(player, () -> {
+                Entity staleEntity = contract.retiredEntity.get();
+                AtomicInteger rejectedRun = new AtomicInteger();
+                AtomicInteger rejectedRetired = new AtomicInteger();
+                TaskService.ScheduleResult rejectedSubmission = taskService.runForEntity(staleEntity,
+                        rejectedRun::incrementAndGet,
+                        rejectedRetired::incrementAndGet);
+                UUID retiredTaskId = contract.retiredRepeatingTaskId.get();
+                boolean retiredRegistryEntryRemoved = retiredTaskId != null && !taskService.getTasks().contains(retiredTaskId);
+                contract.check("retirement", contract.retirementSchedulesAccepted
+                        && rejectedSubmission == TaskService.ScheduleResult.REJECTED
+                        && rejectedRun.get() == 0
+                        && rejectedRetired.get() == 0
+                        && contract.oneShotRuns.get() == 0
+                        && contract.oneShotRetirements.get() == 1
+                        && contract.oneShotRuns.get() + contract.oneShotRetirements.get() == 1
+                        && contract.retiredRepeatingRuns.get() == 0
+                        && contract.repeatingRetirements.get() == 1
+                        && retiredRegistryEntryRemoved);
+            }, null, 10);
+            if (verifySubmission != TaskService.ScheduleResult.ACCEPTED) contract.check("retirement", false);
+        } catch (RuntimeException exception) {
+            contract.check("retirement", false);
+        }
+    }
+
+    private void requestDisabledScheduling(String id) {
+        GSitMain gsit = gsitMain();
+        TaskService taskService = taskService();
+        Player player = sessions.values().stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("no tracked player is available for disabled scheduling proof"));
+        AtomicInteger callbacks = new AtomicInteger();
+        AtomicInteger preDisableRuns = new AtomicInteger();
+        results.put(id, pendingJson(id));
+        TaskService.ScheduleResult preparation = taskService.runForEntity(player, () -> {
+            Location location = player.getLocation().clone();
+            UUID platformCancelledTask = taskService.runAtFixedRateGlobal(preDisableRuns::incrementAndGet, 100, 20);
+            Bukkit.getGlobalRegionScheduler().run(this, ignored -> {
+                boolean wasRegistered = platformCancelledTask != null && taskService.getTasks().contains(platformCancelledTask);
+                getServer().getPluginManager().disablePlugin(gsit);
+
+                TaskService.ScheduleResult global = taskService.runGlobal(callbacks::incrementAndGet);
+                TaskService.ScheduleResult entity = taskService.runForEntity(player, callbacks::incrementAndGet, callbacks::incrementAndGet);
+                TaskService.ScheduleResult atLocation = taskService.runAtLocation(location, callbacks::incrementAndGet);
+                TaskService.ScheduleResult delayed = taskService.runForEntityDelayed(player, callbacks::incrementAndGet, callbacks::incrementAndGet, 1);
+                TaskService.ScheduleResult async = taskService.runAsync(callbacks::incrementAndGet);
+                UUID repeating = taskService.runAtFixedRateForEntity(player, callbacks::incrementAndGet,
+                        callbacks::incrementAndGet, 1, 1);
+                boolean platformTerminalRemoved = platformCancelledTask != null
+                        && !taskService.getTasks().contains(platformCancelledTask);
+                boolean ok = global == TaskService.ScheduleResult.DISABLED
+                        && entity == TaskService.ScheduleResult.DISABLED
+                        && atLocation == TaskService.ScheduleResult.DISABLED
+                        && delayed == TaskService.ScheduleResult.DISABLED
+                        && async == TaskService.ScheduleResult.DISABLED
+                        && repeating == null
+                        && callbacks.get() == 0
+                        && wasRegistered
+                        && platformTerminalRemoved
+                        && preDisableRuns.get() == 0;
+                results.put(id, "{\"status\":\"complete\",\"ok\":" + ok
+                        + ",\"global\":" + quote(global.name())
+                        + ",\"entity\":" + quote(entity.name())
+                        + ",\"location\":" + quote(atLocation.name())
+                        + ",\"delayed\":" + quote(delayed.name())
+                        + ",\"async\":" + quote(async.name())
+                        + ",\"repeatingAccepted\":" + (repeating != null)
+                        + ",\"platformTerminalRemoved\":" + platformTerminalRemoved
+                        + ",\"preDisableRuns\":" + preDisableRuns.get()
+                        + ",\"callbacks\":" + callbacks.get() + "}");
+            });
+        }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"player retired before disabled-scheduling preparation\"}"));
+        if (preparation != TaskService.ScheduleResult.ACCEPTED) {
+            results.put(id, "{\"status\":\"failed\",\"reason\":\"disabled-scheduling preparation was not accepted\",\"submission\":"
+                    + quote(preparation.name()) + "}");
+        }
+    }
+
+    private void requestLegacySchedulerContract(String id, Player player) {
+        GSitMain gsit = gsitMain();
+        if (gsit.isFoliaServer()) throw new IllegalStateException("legacy scheduler contract is Paper-only");
+        TaskService taskService = taskService();
+        VarHandle featureField;
+        boolean featureWasSupported;
+        try {
+            featureField = MethodHandles.privateLookupIn(GSitMain.class, MethodHandles.lookup())
+                    .findVarHandle(GSitMain.class, "supportsTaskFeature", boolean.class);
+            featureWasSupported = (boolean) featureField.get(gsit);
+        } catch (ReflectiveOperationException exception) {
+            throw new IllegalStateException("TaskService fallback selector could not be inspected", exception);
+        }
+
+        SchedulerContractRun contract = new SchedulerContractRun(id, 9);
+        results.put(id, pendingJson(id));
+        Location location = player.getLocation().clone();
+        try {
+            try {
+                featureField.set(gsit, false);
+            } catch (RuntimeException exception) {
+                throw new IllegalStateException("TaskService fallback selector could not be changed", exception);
+            }
+            boolean mainThread = Bukkit.isPrimaryThread();
+            contract.check("legacyOwnership", !gsit.supportsTaskFeature()
+                    && taskService.owns(player) == mainThread
+                    && taskService.owns(location) == mainThread
+                    && taskService.ownsGlobal() == mainThread);
+
+            TaskService.ScheduleResult entity = taskService.runForEntity(player,
+                    () -> contract.check("legacyEntity", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(player)), null);
+            if (entity != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyEntity", false);
+
+            TaskService.ScheduleResult atLocation = taskService.runAtLocation(location,
+                    () -> contract.check("legacyLocation", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(location)));
+            if (atLocation != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyLocation", false);
+
+            TaskService.ScheduleResult global = taskService.runGlobal(() -> contract.check("legacyGlobal",
+                    Bukkit.isPrimaryThread() && getServer().isGlobalTickThread()));
+            if (global != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyGlobal", false);
+
+            TaskService.ScheduleResult async = taskService.runAsync(() -> contract.check("legacyAsync",
+                    taskService.isAsyncContext() && !Bukkit.isPrimaryThread() && !getServer().isGlobalTickThread()));
+            if (async != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyAsync", false);
+
+            int schedulerTickAtSubmission = schedulerTickFor(player, false);
+            TaskService.ScheduleResult delayed = taskService.runForEntityDelayed(player, () ->
+                    contract.check("legacyDelayed", Bukkit.isPrimaryThread()
+                            && getServer().isOwnedByCurrentRegion(player)
+                            && schedulerTickFor(player, false) - schedulerTickAtSubmission >= 2), null, 2);
+            if (delayed != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyDelayed", false);
+
+            AtomicInteger repeatingRuns = new AtomicInteger();
+            AtomicBoolean repeatingOwnerValid = new AtomicBoolean(true);
+            AtomicBoolean repeatingCadenceValid = new AtomicBoolean(true);
+            AtomicInteger previousSchedulerTick = new AtomicInteger(schedulerTickFor(player, false));
+            UUID taskId = taskService.runAtFixedRateForEntity(player, () -> {
+                if (!Bukkit.isPrimaryThread()) repeatingOwnerValid.set(false);
+                int currentSchedulerTick = schedulerTickFor(player, false);
+                int previous = previousSchedulerTick.getAndSet(currentSchedulerTick);
+                int run = repeatingRuns.incrementAndGet();
+                if (currentSchedulerTick - previous < (run == 1 ? 1 : 2)) repeatingCadenceValid.set(false);
+            }, null, 1, 2);
+            if (taskId == null) {
+                contract.check("legacyRepeating", false);
+            } else {
+                TaskService.ScheduleResult cancel = taskService.runForEntityDelayed(player, () -> {
+                    int runsAtCancel = repeatingRuns.get();
+                    taskService.cancel(taskId);
+                    taskService.cancel(taskId);
+                    taskService.cancel(null);
+                    boolean removed = !taskService.getTasks().contains(taskId);
+                    TaskService.ScheduleResult verify = taskService.runForEntityDelayed(player, () ->
+                            contract.check("legacyRepeating", runsAtCancel > 0
+                                    && repeatingRuns.get() == runsAtCancel
+                                    && repeatingOwnerValid.get() && repeatingCadenceValid.get() && removed), null, 2);
+                    if (verify != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyRepeating", false);
+                }, null, 8);
+                if (cancel != TaskService.ScheduleResult.ACCEPTED) contract.check("legacyRepeating", false);
+            }
+
+            Entity retiredEntity = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            contract.retiredEntity.set(retiredEntity);
+            TaskService.ScheduleResult oneShot = taskService.runForEntity(retiredEntity,
+                    contract.oneShotRuns::incrementAndGet,
+                    contract.oneShotRetirements::incrementAndGet);
+            UUID retiredTaskId = taskService.runAtFixedRateForEntity(retiredEntity,
+                    contract.retiredRepeatingRuns::incrementAndGet,
+                    contract.repeatingRetirements::incrementAndGet,
+                    1,
+                    1);
+            contract.retirementSchedulesAccepted = oneShot == TaskService.ScheduleResult.ACCEPTED
+                    && retiredTaskId != null;
+            contract.retiredRepeatingTaskId.set(retiredTaskId);
+            retiredEntity.remove();
+            TaskService.ScheduleResult retirementVerification = taskService.runForEntityDelayed(player, () -> {
+                boolean retiredEntryRemoved = retiredTaskId != null && !taskService.getTasks().contains(retiredTaskId);
+                contract.check("legacyRetirement", contract.retirementSchedulesAccepted
+                        && contract.oneShotRuns.get() == 0
+                        && contract.oneShotRetirements.get() == 1
+                        && contract.oneShotRuns.get() + contract.oneShotRetirements.get() == 1
+                        && contract.retiredRepeatingRuns.get() == 0
+                        && contract.repeatingRetirements.get() == 1
+                        && retiredEntryRemoved);
+            }, null, 10);
+            if (retirementVerification != TaskService.ScheduleResult.ACCEPTED) {
+                contract.check("legacyRetirement", false);
+            }
+
+            Entity selfRemoving = player.getWorld().spawnEntity(location, EntityType.ARMOR_STAND);
+            AtomicInteger selfRemovalRuns = new AtomicInteger();
+            AtomicInteger selfRemovalRetirements = new AtomicInteger();
+            UUID selfRemovalTaskId = taskService.runAtFixedRateForEntity(selfRemoving, () -> {
+                selfRemovalRuns.incrementAndGet();
+                selfRemoving.remove();
+            }, selfRemovalRetirements::incrementAndGet, 1, 1);
+            if (selfRemovalTaskId == null) {
+                contract.check("legacySelfRemoval", false);
+            } else {
+                TaskService.ScheduleResult selfRemovalVerification = taskService.runForEntityDelayed(player, () ->
+                        contract.check("legacySelfRemoval", selfRemovalRuns.get() == 1
+                                && selfRemovalRetirements.get() == 0
+                                && !taskService.getTasks().contains(selfRemovalTaskId)), null, 10);
+                if (selfRemovalVerification != TaskService.ScheduleResult.ACCEPTED) {
+                    contract.check("legacySelfRemoval", false);
+                }
+            }
+        } finally {
+            try {
+                featureField.set(gsit, featureWasSupported);
+            } catch (RuntimeException exception) {
+                throw new IllegalStateException("TaskService feature detection could not be restored", exception);
+            }
+        }
+    }
+
+    private TaskService taskService() {
+        TaskService taskService = gsitMain().getTaskService();
+        if (taskService == null) throw new IllegalStateException("GSit TaskService is unavailable");
+        return taskService;
+    }
+
+    private GSitMain gsitMain() {
+        Plugin plugin = getServer().getPluginManager().getPlugin("GSit");
+        if (!(plugin instanceof GSitMain gsit)) throw new IllegalStateException("GSit plugin instance is unavailable");
+        return gsit;
     }
 
     private void requestPairState(String id, Player top, Player bottom) {
@@ -562,8 +1409,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private void runOnEntity(Player player, String id, ResultSupplier supplier, String action) {
-        EntityScheduler scheduler = player.getScheduler();
-        ScheduledTask scheduled = scheduler.run(this, ignored -> {
+        TaskService.ScheduleResult scheduled = taskService().runForEntity(player, () -> {
             try {
                 if (!getServer().isOwnedByCurrentRegion(player)) {
                     results.put(id, "{\"status\":\"failed\",\"reason\":\"entity scheduler did not own player\"}");
@@ -574,7 +1420,7 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 results.put(id, failureJson(action, throwable));
             }
         }, () -> results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired\"}"));
-        if (scheduled == null) {
+        if (scheduled != TaskService.ScheduleResult.ACCEPTED) {
             results.put(id, "{\"status\":\"failed\",\"reason\":\"entity retired before scheduling\"}");
         }
     }
@@ -629,6 +1475,16 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
         Location location = player.getLocation();
         Entity vehicle = player.getVehicle();
         boolean vehicleOwned = vehicle != null && getServer().isOwnedByCurrentRegion(vehicle);
+        Seat seat = GSitAPI.getSeatByEntity(player);
+        Map<UUID, Seat> allSeats = GSitAPI.getAllSeats();
+        boolean seatIndexConsistent = seat == null
+                ? !allSeats.containsKey(player.getUniqueId())
+                : allSeats.get(player.getUniqueId()) == seat
+                        && GSitAPI.getSeatsByBlock(seat.getBlock()).contains(seat);
+        Entity seatHelper = seat == null ? null : seat.getSeatEntity();
+        boolean seatHelperOwned = seatHelper != null && getServer().isOwnedByCurrentRegion(seatHelper);
+        boolean seatVehicleLinked = seatHelperOwned && vehicleOwned && vehicle == seatHelper
+                && vehicle.getPassengers().contains(player);
         boolean tracked = GSitMain.getInstance().getPlayerSitService().isPlayerInPlayerSitStack(player);
         Entity root = vehicleOwned ? vehicle : player;
         return "{\"status\":\"complete\",\"player\":" + quote(player.getName())
@@ -637,6 +1493,10 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
                 + ",\"vehicle\":" + (vehicleOwned ? quote(vehicle.getUniqueId().toString()) : "null")
                 + ",\"vehicleObservation\":" + quote(vehicle == null ? "none" : vehicleOwned ? "owned" : "unavailable-cross-region")
                 + ",\"vehiclePassengerCheck\":" + (vehicleOwned ? Boolean.toString(vehicle.getPassengers().contains(player)) : "null")
+                + ",\"seatTracked\":" + (seat != null)
+                + ",\"seatIndexConsistent\":" + seatIndexConsistent
+                + ",\"seatHelper\":" + (seatHelperOwned ? quote(seatHelper.getUniqueId().toString()) : "null")
+                + ",\"seatVehicleLinked\":" + seatVehicleLinked
                 + ",\"playerSitTracked\":" + tracked
                 + ",\"onGround\":" + player.isOnGround()
                 + ",\"gliding\":" + player.isGliding()
@@ -780,6 +1640,92 @@ public final class FoliaProbePlugin extends JavaPlugin implements Listener, Comm
     }
 
     private record EventRecord(String type, String subject, String related, String reason, long atNanos, String thread, long threadId) { }
+
+    private static final class SeatCreationAttempt {
+        private final String mode;
+        private int preEventCount;
+        private int sitEventCount;
+        private boolean owner;
+        private boolean reentryAttempted;
+        private boolean reentrantCreateReturnedNull;
+        private boolean cancelled;
+        private UUID sitHelperId;
+
+        private SeatCreationAttempt(String mode) {
+            this.mode = mode;
+        }
+    }
+
+    private record SeatHelperObservation(int count, boolean allEntitiesOwned) { }
+
+    private static final class SeatReplacementAttempt {
+        private final String id;
+        private final Seat oldSeat;
+        private final UUID oldHelperId;
+        private volatile boolean preObserved;
+        private volatile boolean preOwner;
+        private volatile boolean preCreateReturnedNull;
+        private volatile boolean preOldEntityIndex;
+        private volatile boolean preOldBlockIndex;
+        private volatile boolean preVehiclePreserved;
+        private volatile long preThreadId = -1;
+        private volatile boolean postObserved;
+        private volatile boolean postOwner;
+        private volatile boolean oldIndexesRemovedBeforeReplacement;
+        private volatile boolean replacementCreated;
+        private volatile boolean replacementEntityIndex;
+        private volatile boolean replacementBlockIndex;
+        private volatile boolean replacementVehicleLinked;
+        private volatile long postThreadId = -1;
+        private volatile Seat replacement;
+        private volatile UUID replacementHelperId;
+
+        private SeatReplacementAttempt(String id, Seat oldSeat, UUID oldHelperId) {
+            this.id = id;
+            this.oldSeat = oldSeat;
+            this.oldHelperId = oldHelperId;
+        }
+    }
+
+    private final class SchedulerContractRun {
+        private final String id;
+        private final int expectedChecks;
+        private final ConcurrentMap<String, Boolean> checks = new ConcurrentHashMap<>();
+        private final AtomicInteger completedChecks = new AtomicInteger();
+        private final AtomicReference<Entity> retiredEntity = new AtomicReference<>();
+        private final AtomicReference<UUID> retiredRepeatingTaskId = new AtomicReference<>();
+        private final AtomicInteger oneShotRuns = new AtomicInteger();
+        private final AtomicInteger oneShotRetirements = new AtomicInteger();
+        private final AtomicInteger retiredRepeatingRuns = new AtomicInteger();
+        private final AtomicInteger repeatingRetirements = new AtomicInteger();
+        private volatile boolean retirementSchedulesAccepted;
+
+        private SchedulerContractRun(String id) {
+            this(id, 7);
+        }
+
+        private SchedulerContractRun(String id, int expectedChecks) {
+            this.id = id;
+            this.expectedChecks = expectedChecks;
+        }
+
+        private void check(String name, boolean passed) {
+            if (checks.putIfAbsent(name, passed) != null) return;
+            if (completedChecks.incrementAndGet() != expectedChecks) return;
+
+            List<String> names = new ArrayList<>(checks.keySet());
+            names.sort(String::compareTo);
+            boolean ok = checks.values().stream().allMatch(Boolean.TRUE::equals);
+            StringBuilder result = new StringBuilder("{\"status\":\"complete\",\"ok\":")
+                    .append(ok).append(",\"checks\":{");
+            for (int index = 0; index < names.size(); index++) {
+                if (index > 0) result.append(',');
+                String check = names.get(index);
+                result.append(quote(check)).append(':').append(checks.get(check));
+            }
+            results.put(id, result.append("}}").toString());
+        }
+    }
 
     private record HelperLocation(World world, int chunkX, int chunkZ, boolean stopObserved) { }
 

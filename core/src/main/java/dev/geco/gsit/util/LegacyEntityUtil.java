@@ -100,7 +100,10 @@ public class LegacyEntityUtil implements EntityUtil {
             World world = location.getWorld();
             Method spawnMethod = world.getClass().getMethod("spawn", Location.class, Class.class, org.bukkit.util.Consumer.class);
             Entity seatEntity = (Entity) spawnMethod.invoke(world, location, ArmorStand.class, consumer);
-            if(!riding[0]) return null;
+            if(!riding[0]) {
+                seatEntity.remove();
+                return null;
+            }
 
             return seatEntity;
         } catch(Throwable e) { gSitMain.getLogger().log(Level.SEVERE, "Could not spawn entity", e); }

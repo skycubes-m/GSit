@@ -857,8 +857,45 @@ async function executePlatform(platform, jars, options) {
       record.diagnostics.clientMovement = { before: before.location, teleportConfirmation: confirmation, afterMove: movedByClient.location }
     }, recoverFixture)
 
+    await runScenario('TaskService ownership, retirement, delay, and cancellation contracts', async () => {
+      await prepareScenario(false)
+      const id = `scheduler${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`scheduler-contract ${id} GSitA0Alice GSitA0Bob`)
+      if (accepted.status !== 'scheduled') throw new Error(`TaskService contract did not schedule: ${JSON.stringify(accepted)}`)
+      const contract = await awaitProbeResult(id)
+      if (contract.status !== 'complete' || contract.ok !== true) {
+        throw new ScenarioBlocked(`TaskService contract evidence was incomplete: ${JSON.stringify(contract)}`)
+      }
+      record.diagnostics.schedulerContract = contract
+      record.assertions.push('real GSit TaskService callbacks matched independent entity, location, global, and async owner checks across distant players; legacy brand-less Folia detection fixtures passed with ordinary Paper and Bukkit negatives; owner tick observations confirmed deferred and delayed timing, repeating cadence, cancellation, retirement, self-removal cleanup, and deterministic registration races')
+      if (platform === 'folia') {
+        record.assertions.push('off-owner removeEntity returned on the global region, then the entity owner confirmed the scheduled removal')
+      }
+    }, recoverFixture)
+
+    if (platform === 'paper') {
+      await runScenario('TaskService legacy Bukkit scheduler fallback', async () => {
+        await prepareScenario(false)
+        const id = `legacyScheduler${randomBytes(4).toString('hex')}`
+        const accepted = await probe(`legacy-scheduler-contract ${id} GSitA0Alice`)
+        if (accepted.status !== 'scheduled') throw new Error(`legacy TaskService contract did not schedule: ${JSON.stringify(accepted)}`)
+        const contract = await awaitProbeResult(id)
+        if (contract.status !== 'complete' || contract.ok !== true) {
+          throw new ScenarioBlocked(`legacy TaskService fallback evidence was incomplete: ${JSON.stringify(contract)}`)
+        }
+        record.diagnostics.legacySchedulerContract = contract
+        record.assertions.push('the real TaskService Bukkit fallback scheduled deferred entity, location, global, async, delayed, and repeating work with main-thread ownership, internal server tick delay and interval checks, registry cleanup, self-removal, and cancellation')
+      }, recoverFixture)
+    } else {
+      skipScenario('TaskService legacy Bukkit scheduler fallback', 'the legacy Bukkit scheduler path is exercised on Paper; Folia requires its native region schedulers')
+    }
+
     await runScenario('Sit start/stop, actual operation overlap, and seat helper cleanup', async () => {
       await prepareScenario(false)
+      const sitCountBefore = await probe('sit-count')
+      if (sitCountBefore.status !== 'complete' || !Number.isInteger(sitCountBefore.sitCount)) {
+        throw new Error(`GSit sit count was unavailable before seat creation: ${JSON.stringify(sitCountBefore)}`)
+      }
       const overlapId = `sitoverlap${randomBytes(4).toString('hex')}`
       if (platform === 'folia') {
         const armed = await probe(`sit-overlap ${overlapId} GSitA0Alice GSitA0Bob`)
@@ -877,6 +914,10 @@ async function executePlatform(platform, jars, options) {
         throw new Error(`${error.message}; Folia creation-entry observations: ${JSON.stringify(overlapState)}`)
       }
       const helperIds = startEvents.map(event => event.related)
+      const seatIndexStartEvents = await Promise.all(playerNames.map(username => assertEvent('seat_index_start', username)))
+      for (const event of seatIndexStartEvents) {
+        requireProduct(event.reason === null, 'GSit seat indexes or public snapshots disagreed after concurrent creation', event)
+      }
       if (helperIds.some(id => typeof id !== 'string') || new Set(helperIds).size !== playerNames.length) {
         throw new ScenarioBlocked(`probe did not safely capture distinct seat helper UUIDs: ${JSON.stringify(startEvents)}`)
       }
@@ -891,6 +932,29 @@ async function executePlatform(platform, jars, options) {
         skipScenario('overlapping GSit operations on separate regions', 'Paper does not have independently ticking regions')
       }
 
+      const sitCountAfterCreate = await probe('sit-count')
+      requireProduct(sitCountAfterCreate.status === 'complete'
+        && sitCountAfterCreate.sitCount === sitCountBefore.sitCount + playerNames.length,
+      'concurrent seat creation did not increment the cumulative sit count once per seat',
+      { before: sitCountBefore, after: sitCountAfterCreate })
+
+      const duplicateId = `duplicateSeat${randomBytes(4).toString('hex')}`
+      const duplicateAccepted = await probe(`attempt-duplicate-seat ${duplicateId} GSitA0Alice`)
+      if (duplicateAccepted.status !== 'scheduled') {
+        throw new Error(`duplicate seat guard was not scheduled on the player owner: ${JSON.stringify(duplicateAccepted)}`)
+      }
+      const duplicateAttempt = await awaitProbeResult(duplicateId)
+      requireProduct(duplicateAttempt.status === 'complete'
+        && duplicateAttempt.createReturnedNull === true
+        && duplicateAttempt.existingSeatPreserved === true
+        && duplicateAttempt.vehiclePreserved === true
+        && duplicateAttempt.sitCountPreserved === true,
+      'duplicate seat creation changed an existing seat, passenger link, or cumulative count', duplicateAttempt)
+      const sitCountAfterDuplicate = await probe('sit-count')
+      requireProduct(sitCountAfterDuplicate.status === 'complete'
+        && sitCountAfterDuplicate.sitCount === sitCountAfterCreate.sitCount,
+      'rejected duplicate seat creation changed the cumulative sit count', sitCountAfterDuplicate)
+
       const seatedStates = await Promise.all(playerNames.map(captureState))
       for (const state of seatedStates) {
         if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
@@ -904,6 +968,10 @@ async function executePlatform(platform, jars, options) {
       }
       await Promise.all(playerNames.map(username => clients.get(username).chat('/sit')))
       const stopEvents = await Promise.all(playerNames.map(username => assertEvent('sit_stop', username)))
+      const seatIndexStopEvents = await Promise.all(playerNames.map(username => assertEvent('seat_index_stop', username)))
+      for (const event of seatIndexStopEvents) {
+        requireProduct(event.reason === null, 'GSit retained a seat index after concurrent cleanup', event)
+      }
       for (let index = 0; index < helperIds.length; index++) {
         if (stopEvents[index].related !== helperIds[index]) {
           throw new ScenarioBlocked(`seat helper UUID changed between start and stop: ${JSON.stringify({ start: startEvents[index], stop: stopEvents[index] })}`)
@@ -913,7 +981,177 @@ async function executePlatform(platform, jars, options) {
         record.diagnostics.seatHelperRemoval.push(removal)
       }
       for (const username of playerNames) await awaitDetachedState(username, `${username} seat passenger cleanup`)
-      record.assertions.push('two real players completed GSit seat lifecycle and UUID-based helper removal was independently confirmed')
+      const sitCountAfterStop = await probe('sit-count')
+      requireProduct(sitCountAfterStop.status === 'complete'
+        && sitCountAfterStop.sitCount === sitCountAfterCreate.sitCount,
+      'seat removal changed the cumulative sit count', sitCountAfterStop)
+      record.assertions.push('two real players completed concurrent seat creation and cleanup; both indexes and detached API snapshots agreed, duplicate creation preserved its existing seat, cumulative sit counts remained correct, and helper removal was independently confirmed')
+
+      await prepareScenario(true)
+      const sitCountBeforeReplacement = await probe('sit-count')
+      if (sitCountBeforeReplacement.status !== 'complete' || !Number.isInteger(sitCountBeforeReplacement.sitCount)) {
+        throw new Error(`GSit sit count was unavailable before stop-event re-seat: ${JSON.stringify(sitCountBeforeReplacement)}`)
+      }
+      const alice = clients.get('GSitA0Alice')
+      await alice.chat('/sit')
+      const originalStart = await assertEvent('sit_start', 'GSitA0Alice')
+      const originalIndexStart = await assertEvent('seat_index_start', 'GSitA0Alice')
+      requireProduct(originalIndexStart.reason === null, 'original seat indexes disagreed before stop-event re-seat', originalIndexStart)
+
+      const replacementId = `seatReplacement${randomBytes(4).toString('hex')}`
+      const replacementAccepted = await probe(`seat-replacement ${replacementId} GSitA0Alice`)
+      if (replacementAccepted.status !== 'scheduled') {
+        throw new Error(`seat replacement proof was not scheduled on Alice's owner: ${JSON.stringify(replacementAccepted)}`)
+      }
+      const armedReplacement = await awaitProbeResult(replacementId)
+      if (armedReplacement.status !== 'armed' || armedReplacement.oldHelperId !== originalStart.related) {
+        throw new Error(`seat replacement proof did not capture Alice's current seat: ${JSON.stringify(armedReplacement)}`)
+      }
+
+      await alice.chat('/sit')
+      const oldStopEvent = await assertEvent('sit_stop', 'GSitA0Alice')
+      const oldStopIndexEvent = await assertEvent('seat_index_stop', 'GSitA0Alice')
+      const replacementResult = await awaitProbeResult(replacementId)
+      const replacementStart = await awaitEventCount('sit_start', 'GSitA0Alice', 2)
+      const replacementIndexStart = await awaitEventCount('seat_index_start', 'GSitA0Alice', 2)
+      requireProduct(replacementResult.status === 'complete' && replacementResult.ok === true
+        && replacementResult.preOwner === true && replacementResult.preObserved === true
+        && replacementResult.preCreateReturnedNull === true
+        && replacementResult.preOldEntityIndex === true && replacementResult.preOldBlockIndex === true
+        && replacementResult.preVehiclePreserved === true
+        && replacementResult.postOwner === true && replacementResult.postObserved === true
+        && replacementResult.oldIndexesRemovedBeforeReplacement === true
+        && replacementResult.replacementCreated === true
+        && replacementResult.replacementEntityIndex === true && replacementResult.replacementBlockIndex === true
+        && replacementResult.replacementVehicleLinked === true && replacementResult.replacementStillIndexed === true
+        && replacementResult.replacementTrackingPreserved === true
+        && replacementResult.oldHelperId === originalStart.related
+        && replacementResult.replacementHelperId === replacementStart.related
+        // Folia may move the player's owner region between scheduler workers before removal.
+        && replacementResult.preThreadId === oldStopEvent.threadId
+        && replacementResult.postThreadId === oldStopEvent.threadId
+        && oldStopEvent.related === originalStart.related
+        && oldStopIndexEvent.reason === null && replacementIndexStart.reason === null,
+      'same-owner pre-stop duplicate rejection or post-stop replacement lifecycle was inconsistent',
+      { replacementResult, originalStart, replacementStart, oldStopEvent, oldStopIndexEvent, replacementIndexStart })
+
+      const replacementState = await captureState('GSitA0Alice')
+      if (replacementState.ownedByCurrentRegion !== true || replacementState.vehicleObservation === 'unavailable-cross-region'
+        || treeHasUnavailableEntity(replacementState.passengerTree)) {
+        throw new ScenarioBlocked(`replacement seat state could not be safely observed after the old stop operation returned: ${JSON.stringify(replacementState)}`)
+      }
+      requireProduct(replacementState.seatTracked === true && replacementState.seatIndexConsistent === true
+        && replacementState.seatHelper === replacementResult.replacementHelperId
+        && replacementState.seatVehicleLinked === true
+        && replacementState.vehicle === replacementResult.replacementHelperId
+        && replacementState.vehiclePassengerCheck === true,
+      'old stop cleanup did not leave the event-created replacement indexed and mounted after returning', replacementState)
+      const replacementCount = await probe('sit-count')
+      requireProduct(replacementCount.status === 'complete'
+        && replacementCount.sitCount === sitCountBeforeReplacement.sitCount + 2,
+      'old seat removal or replacement creation changed the cumulative seat count unexpectedly',
+      { before: sitCountBeforeReplacement, after: replacementCount })
+
+      await alice.chat('/sit')
+      const replacementStopEvent = await awaitEventCount('sit_stop', 'GSitA0Alice', 2)
+      const replacementStopIndex = await awaitEventCount('seat_index_stop', 'GSitA0Alice', 2)
+      requireProduct(replacementStopEvent.related === replacementResult.replacementHelperId
+        && replacementStopEvent.reason === 'GET_UP' && replacementStopIndex.reason === null,
+      'replacement seat did not complete its own indexed stop lifecycle',
+      { replacementStopEvent, replacementStopIndex })
+      const replacementRemoval = await awaitHelperRemoved(replacementResult.replacementHelperId,
+        `replacement seat helper ${replacementResult.replacementHelperId} to be removed from its loaded chunk`)
+      record.diagnostics.seatHelperRemoval ??= []
+      record.diagnostics.seatHelperRemoval.push(replacementRemoval)
+      const finalReplacementState = await awaitDetachedState('GSitA0Alice', 'replacement seat passenger cleanup')
+      requireProduct(finalReplacementState.seatTracked === false && finalReplacementState.seatIndexConsistent === true,
+        'replacement cleanup left a seat index behind', finalReplacementState)
+      record.assertions.push('a real same-owner pre-stop listener could not duplicate the reserved seat; the public stop listener re-seated Alice after the old indexes and helper cleanup submission, and an owner-scheduled observation after the original removal returned confirmed the replacement indexes and passenger link survived old cleanup')
+    }, recoverFixture)
+
+    const verifySeatCreationAndCleanup = async (result, expectedHelperId = undefined) => {
+      const startEvent = await awaitEventCount('sit_start', 'GSitA0Alice', 1)
+      const indexEvent = await awaitEventCount('seat_index_start', 'GSitA0Alice', 1)
+      requireProduct(indexEvent.reason === null && (expectedHelperId === undefined || startEvent.related === expectedHelperId),
+        'accepted seat creation did not produce one consistently indexed helper', { result, startEvent, indexEvent })
+      const state = await captureState('GSitA0Alice')
+      if (state.ownedByCurrentRegion !== true || state.vehicleObservation === 'unavailable-cross-region'
+        || treeHasUnavailableEntity(state.passengerTree)) {
+        throw new ScenarioBlocked(`created seat state could not be safely observed from Alice's owner: ${JSON.stringify(state)}`)
+      }
+      requireProduct(state.seatTracked === true && state.seatIndexConsistent === true
+        && state.seatHelper === startEvent.related && state.seatVehicleLinked === true
+        && state.vehicle === startEvent.related && state.vehiclePassengerCheck === true,
+      'created seat was not the sole indexed passenger helper', state)
+
+      await clients.get('GSitA0Alice').chat('/sit')
+      const stopEvent = await awaitEventCount('sit_stop', 'GSitA0Alice', 1)
+      const stopIndexEvent = await awaitEventCount('seat_index_stop', 'GSitA0Alice', 1)
+      requireProduct(stopEvent.related === startEvent.related && stopIndexEvent.reason === null,
+        'created seat did not complete its own indexed stop lifecycle', { startEvent, stopEvent, stopIndexEvent })
+      await awaitHelperRemoved(startEvent.related, `seat helper ${startEvent.related} removal after creation contract`)
+      const detached = await awaitDetachedState('GSitA0Alice', 'seat creation contract cleanup')
+      requireProduct(detached.seatTracked === false && detached.seatIndexConsistent === true,
+        'seat creation contract cleanup left an index behind', detached)
+      return startEvent
+    }
+
+    await runScenario('same-owner PreEntitySitEvent reentrancy reserves seat admission', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatReentry${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} reentrant GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat creation reentrancy probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'reentrant' && result.owner === true
+        && result.preEventCount === 1 && result.reentrantCreateReturnedNull === true
+        && result.outerCreated === true && result.outerEntityIndex === true && result.outerBlockIndex === true
+        && result.passengerLinked === true && result.sitEventCount === 1 && result.helperCount === 1
+        && result.helpersOwned === true && result.sitCountDelta === 1
+        && before.status === 'complete' && result.sitHelperId !== null,
+      'reentrant PreEntitySitEvent creation did not admit exactly one mounted and indexed helper', result)
+      const startEvent = await verifySeatCreationAndCleanup(result, result.sitHelperId)
+      record.assertions.push("on Alice's owner thread, a one-shot PreEntitySitEvent listener re-entered createSeat and was rejected; the outer call admitted one helper, consistent indexes and the passenger link, then cleaned up")
+      record.diagnostics.seatCreationReentry = { result, startEvent }
+    }, recoverFixture)
+
+    await runScenario('cancelled seat creation releases its reservation', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatCancel${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} cancel GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat cancellation probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'cancel' && result.owner === true
+        && result.preEventCount === 1 && result.reentrantCreateReturnedNull === true && result.cancelled === true
+        && result.sitEventsBeforeRetry === 0 && result.cleanAfterCancel === true
+        && result.helperCountAfterCancel === 0 && result.cancelHelpersOwned === true
+        && result.retryCreated === true && result.retryEntityIndex === true && result.retryBlockIndex === true
+        && result.retryPassengerLinked === true && result.retryHelperCount === 1 && result.retryHelpersOwned === true
+        && result.sitCountDelta === 1 && before.status === 'complete',
+      'cancelled PreEntitySitEvent left creation state behind or blocked a later seat', result)
+      const startEvent = await verifySeatCreationAndCleanup(result)
+      record.assertions.push('a same-owner reentrant attempt remained rejected during a cancelled PreEntitySitEvent, and a subsequent create succeeded with one indexed, mounted helper')
+      record.diagnostics.seatCreationCancellation = { result, startEvent }
+    }, recoverFixture)
+
+    await runScenario('failed seat creation releases its reservation', async () => {
+      await prepareScenario(false)
+      const before = await probe('sit-count')
+      const id = `seatFailure${randomBytes(4).toString('hex')}`
+      const accepted = await probe(`seat-creation-contract ${id} failure GSitA0Alice`)
+      if (accepted.status !== 'scheduled') throw new Error(`seat failure probe did not schedule: ${JSON.stringify(accepted)}`)
+      const result = await awaitProbeResult(id)
+      requireProduct(result.status === 'complete' && result.mode === 'failure' && result.owner === true
+        && result.failureObserved === true && result.cleanAfterFailure === true
+        && result.helperCountAfterFailure === 0 && result.failureHelpersOwned === true
+        && result.retryCreated === true && result.retryEntityIndex === true && result.retryBlockIndex === true
+        && result.retryPassengerLinked === true && result.retryHelperCount === 1 && result.retryHelpersOwned === true
+        && result.sitCountDelta === 1 && before.status === 'complete',
+      'failed seat creation left state behind or blocked a later valid seat', result)
+      const startEvent = await verifySeatCreationAndCleanup(result)
+      record.assertions.push('an owner-thread exception after the reservation was acquired cleared it, and a subsequent valid create succeeded with one indexed, mounted helper')
+      record.diagnostics.seatCreationFailure = { result, startEvent }
     }, recoverFixture)
 
     await runScenario('multi-packet RCON response framing with real GSit events', async () => {
@@ -1176,6 +1414,25 @@ async function executePlatform(platform, jars, options) {
       }, recoverFixture)
     } else {
       skipScenario('active-session GSit reload regression repro', 'separate opt-in via --include-reload-repro; the pinned Folia baseline has produced a region ownership exception during SitService.handleSafeSeatDismount')
+    }
+
+    if (options.includeReloadRepro) {
+      skipScenario('disabled TaskService submissions', 'the optional reload regression changes GSit enable state before the final disabled-submission check')
+    } else {
+      await runScenario('disabled TaskService submissions', async () => {
+        const id = `disabled${randomBytes(4).toString('hex')}`
+        const accepted = await probe(`disable-gsit ${id}`)
+        if (accepted.status !== 'scheduled') throw new Error(`disabled-state probe did not start: ${JSON.stringify(accepted)}`)
+        const result = await awaitProbeResult(id)
+        if (result.status !== 'complete' || result.ok !== true
+          || result.global !== 'DISABLED' || result.entity !== 'DISABLED'
+          || result.location !== 'DISABLED' || result.delayed !== 'DISABLED' || result.async !== 'DISABLED'
+          || result.callbacks !== 0) {
+          throw new ScenarioBlocked(`disabled TaskService submissions were not rejected without callbacks: ${JSON.stringify(result)}`)
+        }
+        record.diagnostics.disabledScheduling = result
+        record.assertions.push('disabled TaskService entity, location, global, delayed, and async submissions returned DISABLED without running callbacks')
+      }, recoverFixture)
     }
 
     skipScenario('two-player elytra carry versus solo/independent gliders', 'the pinned headless client acknowledges teleports and sends controlled movement, but does not simulate client-side elytra physics or chunk streaming; a comparison would not isolate GSit behavior reliably')

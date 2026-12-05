@@ -223,7 +223,7 @@ public class Pose implements dev.geco.gsit.model.Pose {
         if(poseType == PoseType.LAY || poseType == PoseType.LEGS_UP) sendPacket(spawnPlayer, teleportNpcPacket);
         if(poseType == PoseType.SPIN) sendPacket(spawnPlayer, rotateNpcPacket);
 
-        gSitMain.getTaskService().runDelayed(() -> {
+        gSitMain.getTaskService().runForEntityDelayed(() -> {
             sendPacket(spawnPlayer, removeNpcInfoPacket);
         }, seatPlayer, 15);
     }

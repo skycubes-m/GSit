@@ -282,9 +282,9 @@ public class Pose implements dev.geco.gsit.model.Pose {
     private void addViewerPlayer(Player player) {
         sendPacket(player, bundle);
         if(poseType != PoseType.LAY && poseType != PoseType.LEGS_UP) return;
-        gSitMain.getTaskService().runDelayed(() -> {
+        gSitMain.getTaskService().runForEntityDelayed(() -> {
             sendPacket(player, teleportNpcPacket);
-            gSitMain.getTaskService().runDelayed(() -> {
+            gSitMain.getTaskService().runForEntityDelayed(() -> {
                 sendPacket(player, teleportNpcPacket);
             }, player, 2);
         }, player, 2);
