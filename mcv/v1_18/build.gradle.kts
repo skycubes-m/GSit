@@ -9,6 +9,9 @@ dependencies {
 }
 
 paperweight.reobfArtifactConfiguration = io.papermc.paperweight.userdev.ReobfArtifactConfiguration.REOBF_PRODUCTION
+paperweight.javaLauncher.set(javaToolchains.launcherFor {
+    languageVersion = JavaLanguageVersion.of(17)
+})
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(18)
